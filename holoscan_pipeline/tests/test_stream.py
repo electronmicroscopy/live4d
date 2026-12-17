@@ -78,8 +78,8 @@ def image_message(image_id, value, shape=(96, 96), pixels=None):
 
 def run_series(series, *, batch_size=4, scan=(4, 2), service=False, delay=False,
                processing_delay=0, queue_depth=4, defer_readback=False, expect_error=False,
-               appendices=None, placements=None, writer=None, pixels=None, encoder=None, parallax=None, batch_hook=None,
-               after_series=None):
+               appendices=None, placements=None, writer=None, pixels=None, encoder=None, parallax=None,
+               frame_average=None, batch_hook=None, after_series=None, max_scans=0, seconds=None):
     observed, results, errors, starts, batch_shapes = [], [], [], [], []
     appendices = appendices or {}
     context = zmq.Context()
@@ -112,11 +112,13 @@ def run_series(series, *, batch_size=4, scan=(4, 2), service=False, delay=False,
 
     config = PipelineConfig(batch_size=batch_size, queue_depth=queue_depth,
                             scan=dict(width=scan[0], height=scan[1]),
-                            execute=dict(mode="service" if service else "finite", seconds=3 if service else 10),
+                            execute=dict(mode="service" if service else "finite",
+                                         seconds=(3 if service else 10) if seconds is None else seconds,
+                                         max_scans=max_scans),
                             zmq=dict(endpoint=f"tcp://127.0.0.1:{port}"),
                             writer=dict(writer or {}, enabled=writer is not None),
                             encoder=dict(enabled=encoder is not None),
-                            parallax=parallax or {})
+                            parallax=parallax or {}, frame_average=frame_average or {})
     app = PipelineApp(config, observer=observer, encoder_sink=encoder)
     stopping = threading.Event()
 
@@ -126,7 +128,8 @@ def run_series(series, *, batch_size=4, scan=(4, 2), service=False, delay=False,
         except BaseException as error:
             errors.append(error)
 
-    thread = threading.Thread(target=receive)
+    # A daemon: a run that fails to end must fail its test, not keep pytest from exiting.
+    thread = threading.Thread(target=receive, daemon=True)
     thread.start()
     try:
         assert app.ready.wait(20), errors
@@ -152,12 +155,13 @@ def run_series(series, *, batch_size=4, scan=(4, 2), service=False, delay=False,
             assert errors, errors
             return observed, results, app.plan, batch_shapes
         assert not errors, errors
+        expected_series = series[:max_scans] if max_scans else series
         assert starts == [cbor2.dumps(cbor2.CBORTag(
             55799, start_message(entry[0], len(entry[1]),
                                  entry[2] if len(entry) > 2 else (96, 96),
                                  entry[4] if len(entry) > 4 else "uint16",
                                  appendices.get(entry[0]))))
-                          for entry in series]
+                          for entry in expected_series]
         if defer_readback:
             observed[:] = [(batch_id, sid, ids, cp.asnumpy(pixels))
                            for batch_id, sid, ids, pixels in observed]
@@ -245,6 +249,45 @@ def test_consecutive_empty_partial_series_and_scan_gaps(capfd):
         timestamps = [datetime.fromisoformat(row["timestamp_utc"]) for _, row in entries]
         assert all(stamp.utcoffset() == timezone.utc.utcoffset(stamp) for stamp in timestamps)
         assert timestamps == sorted(timestamps)
+
+
+def test_service_stops_after_configured_number_of_scans():
+    # No deadline: the run must end by itself, through the completion latch.
+    _, results, _, _ = run_series(
+        [(1, [0, 1]), (2, []), (3, [0])], service=True, max_scans=2, seconds=0)
+    assert [result["series_id"] for result in results] == [1, 2]
+
+
+def test_service_parallax_saves_only_counted_scans(tmp_path):
+    pytest.importorskip("torch")
+    settings = dict(_PARALLAX, accumulate="scan", out_dir=str(tmp_path), live_every=100)
+    series = [(sid, list(range(8)), (96, 96)) for sid in (1, 2, 3)]
+    _, results, _, _ = run_series(series, scan=(4, 2), service=True, max_scans=2, seconds=0,
+                                  parallax=settings, pixels=series_pixels)
+    assert [result["series_id"] for result in results] == [1, 2]
+    assert (tmp_path / "parallax_recon_scan001.npy").is_file()
+    assert (tmp_path / "parallax_recon_scan002.npy").is_file()
+    assert not (tmp_path / "parallax_recon_scan003.npy").exists()
+
+
+def test_service_max_scans_ends_every_branch_by_itself(tmp_path):
+    """Writer, parallax and frame average all count the scans; the last one ends the run."""
+    pytest.importorskip("torch")
+    series = [(1, list(range(8)), (96, 96)), (2, list(range(8)), (192, 192)),
+              (3, list(range(8)), (96, 96))]
+    _, results, _, _ = run_series(
+        series, scan=(4, 2), service=True, max_scans=2, seconds=0, pixels=series_pixels,
+        writer=dict(output_dir=str(tmp_path / "h5")),
+        parallax=dict(_PARALLAX, accumulate="scan", out_dir=str(tmp_path / "px"), live_every=100),
+        frame_average=dict(enabled=True, viewer_port=0, out_dir=str(tmp_path / "fa")))
+    assert [result["series_id"] for result in results] == [1, 2]
+    assert sorted(p.name for p in (tmp_path / "h5").glob("*_master.h5")) == [
+        "series_1_master.h5", "series_2_master.h5"]
+    assert sorted(p.name for p in (tmp_path / "px").glob("parallax_recon_scan*.npy")) == [
+        "parallax_recon_scan001.npy", "parallax_recon_scan002.npy"]
+    assert sorted(p.name for p in (tmp_path / "fa").glob("frame_average_scan*.npy")) == [
+        "frame_average_scan001.npy", "frame_average_scan002.npy"]
+    assert np.load(tmp_path / "fa/frame_average_scan002.npy").shape == (192, 192)
 
 
 def test_deferred_readback_preserves_many_batches_and_totals():
@@ -822,6 +865,42 @@ def test_parallax_empty_partial_and_changed_geometry(tmp_path):
     assert plan.ok and [result["images"] for result in results] == [0, 3, 1]
     assert len(list(tmp_path.glob("parallax_recon_scan*.npy"))) == 3
 
+
+def test_frame_average_is_independent_and_resets_for_changed_detector_geometry(tmp_path):
+    settings = dict(enabled=True, window_s=10.0, live_every=0.1, viewer_port=0,
+                    out_dir=str(tmp_path))
+
+    _, results, plan, _ = run_series(
+        [(1, [0, 1, 2], (96, 96)), (2, [0, 1], (192, 192))],
+        scan=(3, 1), batch_size=2, service=True,
+        pixels=lambda sid, image_id, shape: np.full(shape, sid * 10 + image_id + 1,
+                                                     dtype=np.uint16),
+        frame_average=settings)
+
+    assert plan.ok and [result["images"] for result in results] == [3, 2]
+    np.testing.assert_array_equal(np.load(tmp_path / "frame_average_scan001.npy"),
+                                  np.full((96, 96), 12, dtype=np.float32))
+    np.testing.assert_array_equal(np.load(tmp_path / "frame_average_scan002.npy"),
+                                  np.full((192, 192), 21.5, dtype=np.float32))
+    assert json.loads((tmp_path / "bf_disk_scan001.json").read_text())["frame_count"] == 3
+    assert json.loads((tmp_path / "bf_disk_scan002.json").read_text())["frame_count"] == 2
+    assert np.load(tmp_path / "frame_average.npy").shape == (192, 192)
+
+
+def test_parallax_and_frame_average_run_together(tmp_path):
+    """Each branch must get its own runtime when both are enabled."""
+    pytest.importorskip("torch")
+    _, results, plan, _ = run_series(
+        [(1, list(range(8)), (96, 96)), (2, list(range(8)), (192, 192))], scan=(4, 2), service=True,
+        parallax=dict(_PARALLAX, accumulate="scan", out_dir=str(tmp_path / "px"), live_every=100),
+        frame_average=dict(enabled=True, viewer_port=0, out_dir=str(tmp_path / "fa")),
+        pixels=series_pixels)
+    assert plan.ok and [result["images"] for result in results] == [8, 8]
+    for scan, shape in ((1, (96, 96)), (2, (192, 192))):
+        assert (tmp_path / f"px/parallax_recon_scan{scan:03d}.npy").is_file()
+        expected = np.mean([series_pixels(scan, i, shape) for i in range(8)], axis=0)
+        np.testing.assert_allclose(np.load(tmp_path / f"fa/frame_average_scan{scan:03d}.npy"),
+                                   expected, rtol=1e-6)
 
 
 def test_parallax_live_http_tuning_applies_on_runtime_callback(tmp_path):

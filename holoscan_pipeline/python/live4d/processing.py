@@ -86,11 +86,14 @@ class VirtualDetectorOp(hs.Operator):
     adf_inner = hs.Param(24.0)
     adf_outer = hs.Param(48.0)
 
-    def __init__(self, *, ready=None, finite=True, observer=None, release=None, completion=None):
+    def __init__(self, *, ready=None, finite=True, observer=None, release=None, completion=None,
+                 max_scans=0):
         super().__init__()
         self.ready = ready
         self.finite = finite
         self.completion = completion
+        self.max_scans = max_scans
+        self.completed_scans = 0
         self.observer = observer
         self.release = release
         self.last = None
@@ -147,6 +150,10 @@ class VirtualDetectorOp(hs.Operator):
                 del view
                 if self.ready is not None:
                     self.ready.set()
+                if self.release is not None:
+                    self.release(int(batch.batch_id))
+                return
+            if self.max_scans and self.completed_scans >= self.max_scans:
                 if self.release is not None:
                     self.release(int(batch.batch_id))
                 return
@@ -233,9 +240,11 @@ class VirtualDetectorOp(hs.Operator):
                 _log_series("series-result", result)
                 if self.observer is not None:
                     self.observer(batch, positioned)
+                self.completed_scans += 1
                 self.series = self.image = None
                 self.announced_images = None
-                if self.finite and (self.completion is None or self.completion.arrive()):
+                if ((self.finite or self.completed_scans >= self.max_scans > 0)
+                        and (self.completion is None or self.completion.arrive())):
                     ctx.request_completion()
             if self.release is not None:
                 self.release(int(batch.batch_id))
@@ -252,10 +261,11 @@ class AnsEncoderOp(hs.Operator):
     scan_width = hs.Param(1000)
     scan_height = hs.Param(1000)
 
-    def __init__(self, *, sink, release, consumer, finite=True, completion=None):
+    def __init__(self, *, sink, release, consumer, finite=True, completion=None, max_scans=0):
         super().__init__()
         self.sink, self.release, self.consumer = sink, release, consumer
         self.finite, self.completion = finite, completion
+        self.max_scans = max_scans
 
     def setup(self, spec):
         spec.input(self.inp)
@@ -269,6 +279,7 @@ class AnsEncoderOp(hs.Operator):
         self.device = cp.cuda.Device(self.device_id)
         self.encoder = SeriesEncoder(self.sink, (self.scan_height, self.scan_width))
         self.series = None
+        self.completed_scans = 0
 
     def compute(self, ctx):
         batch = self.inp.receive().data
@@ -276,6 +287,9 @@ class AnsEncoderOp(hs.Operator):
         with self.device, runtime_stream, cp.cuda.Stream.from_external(runtime_stream):
             if batch.pipeline_ready:
                 cp.from_dlpack(batch.frames)   # exercise the runtime Tensor-to-CuPy handoff
+            elif self.max_scans and self.completed_scans >= self.max_scans:
+                self.release(int(batch.batch_id), self.consumer)
+                return
             else:
                 if batch.start_of_series:
                     self.series = parse_start(bytes(batch.start_metadata))
@@ -299,7 +313,9 @@ class AnsEncoderOp(hs.Operator):
                                                        device=self.device_id, stage="ans",
                                                        encode_interval_s=time.perf_counter() - self.started))
                     self.series = None
-                    if self.finite and (self.completion is None or self.completion.arrive()):
+                    self.completed_scans += 1
+                    if ((self.finite or self.completed_scans >= self.max_scans > 0)
+                            and (self.completion is None or self.completion.arrive())):
                         ctx.request_completion()
         self.release(int(batch.batch_id), self.consumer)
 
@@ -310,10 +326,12 @@ class ParallaxOp(hs.Operator):
     device_id = hs.Param(0)
 
     def __init__(self, *, runtime, ready=None, release=None, consumer=0,
-                 finite=True, completion=None):
+                 finite=True, completion=None, max_scans=0):
         super().__init__()
         self.runtime, self.ready, self.release = runtime, ready, release
         self.consumer, self.finite, self.completion = consumer, finite, completion
+        self.max_scans = max_scans
+        self.completed_scans = 0
         self.series = None
         self.received = 0
         self.published_ns = None    # the previous batch's publish time (OBF's share of the gap)
@@ -369,6 +387,8 @@ class ParallaxOp(hs.Operator):
                     if self.ready is not None:
                         self.ready.set()
                     return
+                if self.max_scans and self.completed_scans >= self.max_scans:
+                    return
                 if batch.start_of_series:
                     if self.series is not None:
                         raise ValueError("Parallax START arrived before END")
@@ -401,7 +421,83 @@ class ParallaxOp(hs.Operator):
                     stream.synchronize()
                     self.runtime.finish_series()
                     self.series = None
-                    if self.finite and (self.completion is None or self.completion.arrive()):
+                    self.completed_scans += 1
+                    if ((self.finite or self.completed_scans >= self.max_scans > 0)
+                            and (self.completion is None or self.completion.arrive())):
+                        ctx.request_completion()
+        finally:
+            if self.release is not None:
+                self.release(int(batch.batch_id), self.consumer)
+
+
+class FrameAverageOp(hs.Operator):
+    """Accumulate detector averages on this branch's runtime CUDA stream."""
+    inp = hs.Input("input", DecodedBatch)
+    device_id = hs.Param(0)
+
+    def __init__(self, *, runtime, ready=None, release=None, consumer=0,
+                 finite=True, completion=None, max_scans=0):
+        super().__init__()
+        self.runtime, self.ready, self.release = runtime, ready, release
+        self.consumer, self.finite, self.completion = consumer, finite, completion
+        self.max_scans = max_scans
+        self.completed_scans = 0
+        self.series = None
+        self.received = 0
+
+    def setup(self, spec):
+        spec.input(self.inp)
+
+    def contract(self):
+        return hs.Contract().trigger(hs.OnEach(self.inp))
+
+    def start(self):
+        self.device = cp.cuda.Device(self.device_id)
+
+    def compute(self, ctx):
+        sample = self.inp.receive()
+        batch = sample.data
+        runtime_stream = ctx.stream()
+        try:
+            with self.device, runtime_stream, cp.cuda.Stream.from_external(runtime_stream) as stream:
+                if batch.pipeline_ready:
+                    view = cp.from_dlpack(batch.frames)
+                    stream.synchronize()
+                    del view
+                    if self.ready is not None:
+                        self.ready.set()
+                    return
+                if self.max_scans and self.completed_scans >= self.max_scans:
+                    return
+                if batch.start_of_series:
+                    if self.series is not None:
+                        raise ValueError("Frame-average START arrived before END")
+                    self.series = parse_start(bytes(batch.start_metadata))
+                    if self.series.id != batch.series_id:
+                        raise ValueError("Invalid frame-average series boundary")
+                    self.runtime.start_series(self.series.shape)
+                    self.received = 0
+                if self.series is None or self.series.id != batch.series_id:
+                    raise ValueError("Frame-average batch has no matching START")
+                if tuple(batch.frames.shape[1:]) != self.series.shape:
+                    raise ValueError("Frame-average image geometry does not match START")
+                count = len(batch.image_ids)
+                if count > batch.frames.shape[0]:
+                    raise ValueError("Frame-average valid length exceeds tensor capacity")
+                if count:
+                    frames = cp.from_dlpack(batch.frames)[:count]
+                    self.runtime.feed(frames)
+                    self.received += count
+                    del frames
+                if batch.end_of_series:
+                    if int(batch.series_images) != self.received:
+                        raise ValueError("Frame-average END image count does not match delivered images")
+                    stream.synchronize()
+                    self.runtime.finish_series()
+                    self.series = None
+                    self.completed_scans += 1
+                    if ((self.finite or self.completed_scans >= self.max_scans > 0)
+                            and (self.completion is None or self.completion.arrive())):
                         ctx.request_completion()
         finally:
             if self.release is not None:

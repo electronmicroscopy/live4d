@@ -13,7 +13,7 @@ import holoscan as hs
 from .config import PipelineConfig, load_config
 from .operators import (DecompressGpuOp, H5WriterOp, RdmaRxOp, ZmqRxOp, _CompletionLatch,
                         _PublicationWindow)
-from .processing import (AnsEncoderOp, ParallaxOp, ParallaxTickOp, ScanTensorOp,
+from .processing import (AnsEncoderOp, FrameAverageOp, ParallaxOp, ParallaxTickOp, ScanTensorOp,
                          TickedParallaxOp, VirtualDetectorOp)
 
 
@@ -36,10 +36,15 @@ class PipelineApp:
         self.config = config
         self.ready = threading.Event()
         self.parallax_runtime = None
+        self.frame_average_runtime = None
         parallax = config.parallax["enabled"]
         if parallax:
             from .parallax.runtime import ParallaxRuntime
             self.parallax_runtime = ParallaxRuntime(config, device=f"cuda:{config.device}", live=True)
+        frame_average = config.frame_average["enabled"]
+        if frame_average:
+            from .frame_average import FrameAverageRuntime
+            self.frame_average_runtime = FrameAverageRuntime(config)
         writing = config.writer["enabled"]
         encoding = config.encoder["enabled"]
         if encoding and encoder_sink is None:
@@ -49,10 +54,11 @@ class PipelineApp:
         finite = config.execute["mode"] == "finite"
         # One spare queue slot covers a released input until its callback commits consumption.
         # The HDF5 writer is decoded consumer 1; the ANS encoder is the next one.
-        consumers = 1 + writing + encoding + parallax
+        consumers = 1 + writing + encoding + parallax + frame_average
         self.decoded_window = _PublicationWindow(config.queue_depth - 1, consumers)
         # Requested completion does not drain queues; the last END consumer requests it.
-        self.completion = _CompletionLatch(consumers) if consumers > 1 and finite else None
+        max_scans = config.execute["max_scans"]
+        self.completion = _CompletionLatch(consumers) if consumers > 1 and (finite or max_scans) else None
         self.graph = hs.Graph("dectris-4dstem", default_clock=hs.RealtimeClock)
         graph = self.graph
         if config.transport == "zmq":
@@ -80,13 +86,13 @@ class PipelineApp:
         scan = graph.op(ScanTensorOp, "scan", scan_width=config.scan["width"],
                         scan_height=config.scan["height"])
         graph.add_flow(decoded.output, scan.input, queue_depth=config.queue_depth)
-        ready, completion = _Readiness(self.ready, 1 + parallax), self.completion
+        ready, completion = _Readiness(self.ready, 1 + parallax + frame_average), self.completion
         release = self.decoded_window.release
 
         class BoundDetector(VirtualDetectorOp):
             def __init__(self):
                 super().__init__(ready=ready, finite=finite, observer=observer, release=release,
-                                 completion=completion)
+                                 completion=completion, max_scans=max_scans)
 
         detector = graph.op(BoundDetector, "detector", device_id=config.device,
                             scan_width=config.scan["width"], scan_height=config.scan["height"],
@@ -102,6 +108,7 @@ class PipelineApp:
                                 images_per_file=config.writer["images_per_file"],
                                 staging_batches=config.writer["staging_batches"],
                                 batch_size=config.batch_size, device=config.device,
+                                max_scans=max_scans,
                                 publication_window=self.decoded_window.handle, window_consumer=1,
                                 completion_latch=self.completion.handle if self.completion else 0)
             graph.add_flow(decoded.output, writer.input, queue_depth=config.queue_depth)
@@ -110,7 +117,7 @@ class PipelineApp:
             class BoundEncoder(AnsEncoderOp):
                 def __init__(self):
                     super().__init__(sink=encoder_sink, release=release, consumer=1 + writing,
-                                     finite=finite, completion=completion)
+                                     finite=finite, completion=completion, max_scans=max_scans)
 
             encoder = graph.op(BoundEncoder, "ans_encoder", device_id=config.device,
                                scan_width=config.scan["width"], scan_height=config.scan["height"])
@@ -128,7 +135,7 @@ class PipelineApp:
                 def __init__(self):
                     super().__init__(runtime=runtime, ready=ready, release=release,
                                      consumer=1 + writing + encoding,
-                                     finite=finite, completion=completion)
+                                     finite=finite, completion=completion, max_scans=max_scans)
 
             reconstruct = graph.op(BoundParallax, "parallax", device_id=config.device)
             graph.add_flow(decoded.output, reconstruct.input, queue_depth=config.queue_depth)
@@ -139,6 +146,20 @@ class PipelineApp:
                                queue_policy=hs.QueuePolicy.DROP_OLDEST)
                 members.append(clock)
             graph.partition("parallax").add(*members)
+        if frame_average:
+            # Its own name: hs.compile constructs the operators again, after this point, so a
+            # shared `runtime` would hand the parallax operator this branch's runtime.
+            average_runtime = self.frame_average_runtime
+
+            class BoundFrameAverage(FrameAverageOp):
+                def __init__(self):
+                    super().__init__(runtime=average_runtime, ready=ready, release=release,
+                                     consumer=1 + writing + encoding + parallax,
+                                     finite=finite, completion=completion, max_scans=max_scans)
+
+            average = graph.op(BoundFrameAverage, "frame_average", device_id=config.device)
+            graph.add_flow(decoded.output, average.input, queue_depth=config.queue_depth)
+            graph.partition("frame_average").add(average)
         deployment = hs.execution.DeploymentBinding()
         deployment.bind_tensor_output_device(
             operator_path="decompress_gpu" if config.transport == "zmq" else "rdma_rx",
@@ -154,6 +175,8 @@ class PipelineApp:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, lambda *_: stopping.set())
         try:
+            if self.frame_average_runtime is not None:
+                self.frame_average_runtime.open()
             if self.parallax_runtime is not None:
                 self.parallax_runtime.open()
             with hs.run_async(self.plan) as session:
@@ -174,9 +197,13 @@ class PipelineApp:
                         raise RuntimeError(f"Holoscan run failed: {session.summary()}")
                     return session.termination
                 finally:
+                    if self.frame_average_runtime is not None:
+                        self.frame_average_runtime.close()
                     if self.parallax_runtime is not None:
                         self.parallax_runtime.close()
         finally:
+            if self.frame_average_runtime is not None:
+                self.frame_average_runtime.close()
             if self.parallax_runtime is not None:
                 self.parallax_runtime.close()
             for sig, handler in previous.items():

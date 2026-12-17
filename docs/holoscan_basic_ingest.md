@@ -12,6 +12,7 @@ ZMQ → pinned compressed batches → GPU BSLZ4 decode ─┐
                                                  ├→ DecodedBatch
 RDMA → registered ingress ring → GPU tensor loan ─┘       ├→ scan positions → BF/ADF
                                                          ├→ parallax (optional)
+                                                         ├→ frame average (optional)
                                                          ├→ NXmx / EM HDF5 writer (optional)
                                                          └→ ANS encoder (optional)
 ```
@@ -27,6 +28,8 @@ RDMA → registered ingress ring → GPU tensor loan ─┘       ├→ scan po
 | `holoscan_pipeline/python/live4d/config.py` | Shared configuration and validation |
 | `holoscan_pipeline/python/live4d/algorithms/virtual_detectors.py` | CuPy BF/ADF masks and per-frame integration |
 | `holoscan_pipeline/python/live4d/processing.py` | Scan placement and Holoscan processing operators, including CUDA synchronization and tensor lifetime |
+| `holoscan_pipeline/python/live4d/algorithms/frame_average.py`, `algorithms/probe.py` | Bounded rolling frame averages and BF-disk measurement |
+| `holoscan_pipeline/python/live4d/frame_average.py` | Frame-average lifecycle, viewer publication, and file output |
 | `holoscan_pipeline/python/live4d/operators.py` | Python access to registered native ingest operators |
 | `holoscan_pipeline/cpp/` | ZMQ reception, GPU decompression, RDMA gathering, bounded publication, and NXmx HDF5 writing |
 | `holoscan_pipeline/schemas/` | Typed batch messages; CMake generates their Python and C++ bindings |
@@ -118,14 +121,18 @@ shipped ZMQ YAML.
 
 `transport` selects `zmq` or `rdma`. The common settings are `batch_size`, `queue_depth`,
 `device`, `scan.width/height`, `detector.bf_radius/adf_inner/adf_outer`,
-`execute.mode/seconds`, and `writer`. Unknown sections and keys are rejected. `batch_size` is between
-1 and 1000; `queue_depth` is between 2 and 16 per graph edge.
+`execute.mode/seconds/max_scans`, `writer`, and the optional `frame_average` section. Unknown sections and
+keys are rejected. `batch_size` is between 1 and 1000; `queue_depth` is between 2 and 16 per graph edge.
 
 The receiver publishes exactly `batch_size` images during an acquisition and flushes the
 remainder before END. A batch never contains images from different series. Empty series
 still publish ordered START and END messages. `execute.mode: finite` completes after the
 first processed END; `service` continues across series. `seconds: 0` disables the time
-limit. A positive limit begins at readiness. SIGINT/SIGTERM request cooperative shutdown;
+limit. In service mode, `max_scans: 0` disables the scan-count limit; a positive value stops
+after that many complete series have reached END on every enabled processing branch. Empty
+series count, and `max_scans` requires `mode: service`. For example, `max_scans: 20` exits
+after twenty completed series. A configured time limit may stop the run sooner, including
+mid-series. A positive time limit begins at readiness. SIGINT/SIGTERM request cooperative shutdown;
 shutdown does not fabricate an acquisition END or publish an incomplete acquisition.
 RDMA sender disconnection retains the backend's one-second drain grace before stopping;
 an abrupt disconnect does not guarantee completion of an acquisition still in flight.
@@ -174,6 +181,45 @@ switching to binned images does not shrink the pool allocation.
 The two float32 scan maps use `8 * width * height` bytes of the series' raster, before temporary
 arrays, retained prior-series results, runtime tensors, and decoder scratch. The RDMA
 ring is additional storage. Scan size, batch size, and queue depth affect memory demand.
+
+## Independent frame-average view
+
+`frame_average.enabled: true` adds its own decoded-batch consumer. It averages the raw detector
+images independently of raster placement and BF/ADF processing; it is not the scan image or a
+reconstruction. START resets the window and full-series average for each acquisition, including
+when the detector changes between 96×96 and 192×192.
+
+```yaml
+frame_average:
+  enabled: true
+  window_s: 0.1
+  live_every: 0.1
+  viewer_port: 8050
+  viewer_host: "127.0.0.1"
+  out_dir: "/out"
+  live_endpoint: ""
+```
+
+The browser viewer shows the rolling mean from the last `window_s` seconds, refreshed no faster
+than `live_every`. Each batch is reduced once, to a per-pixel sum shared by the window and the
+series mean. The window pools those sums into 32 time buckets, so its edge moves `window_s`/32
+(or a batch, if longer) at a time, and it holds at most 33 summed frames whatever the frame rate
+or `window_s`. Set `viewer_port: 0` to disable the browser viewer.
+`live_endpoint` optionally publishes the same snapshots over the shared live-stream protocol.
+With both frame-average and parallax viewers enabled, configure different ports.
+
+At END the full-series mean is saved as `frame_average.npy` and
+`frame_average_scanNNN.npy` in `out_dir`; the unnumbered file is replaced by each later series.
+The BF disk's diameter and center are estimated on the series mean and recorded, with the
+pixels left out, in `bf_disk.json` and `bf_disk_scanNNN.json`, or an estimation error if no disk
+stands above the background. The disk is the pixels above halfway between the background and
+the disk's level (both medians), with flagged (dtype-maximum) and hot (above 5× the disk's
+level) pixels left out; its diameter is that area's equivalent circle. Commissioning's
+partial-pixel fit (`calibrate`) remains the reference for the angular sampling; on soft-edged
+disks the two differ by about 1%. The live view reports the same estimate on the rolling mean
+and shows the pixels left out at the image median, so that they do not set its colour scale;
+saved averages are unmodified. The final partial series is saved on interrupted shutdown after
+device work has been synchronized.
 
 ## HDF5 output
 
@@ -317,7 +363,8 @@ From the repository root, in a Python 3.12+ environment:
 ```bash
 python3 -m pip install pytest pyyaml
 PYTHONPATH=holoscan_pipeline/python python3 -m pytest -q \
-  holoscan_pipeline/tests/test_pipeline_settings.py
+  holoscan_pipeline/tests/test_pipeline_settings.py \
+  holoscan_pipeline/tests/test_frame_average.py
 ```
 
 See the [transport package tests](../dectris/README.md#tests) for CPU protocol checks.

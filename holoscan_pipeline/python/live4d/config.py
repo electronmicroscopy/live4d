@@ -1,4 +1,5 @@
 """Validate the common application settings without loading GPU libraries."""
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 import yaml
@@ -13,7 +14,7 @@ class PipelineConfig:
     device: int = 0
     scan: dict = field(default_factory=lambda: dict(width=1000, height=1000))
     detector: dict = field(default_factory=lambda: dict(bf_radius=16.0, adf_inner=24.0, adf_outer=48.0))
-    execute: dict = field(default_factory=lambda: dict(mode="finite", seconds=0.0))
+    execute: dict = field(default_factory=lambda: dict(mode="finite", seconds=0.0, max_scans=0))
     zmq: dict = field(default_factory=lambda: dict(endpoint="tcp://127.0.0.1:5555"))
     rdma: dict = field(default_factory=lambda: dict(remote_address="", local_address="", device="",
                                                  ring_memory="gpu", ring_mib=64, max_batch=512,
@@ -25,18 +26,22 @@ class PipelineConfig:
     encoder: dict = field(default_factory=lambda: dict(enabled=False, keep=1))
 
     parallax: dict = field(default_factory=lambda: dict(enabled=False))
+    frame_average: dict = field(default_factory=lambda: dict(enabled=False))
 
     def __post_init__(self):
         object.__setattr__(self, "parallax", validate_parallax(self.parallax))
         defaults = dict(scan=dict(width=1000, height=1000),
                         detector=dict(bf_radius=16.0, adf_inner=24.0, adf_outer=48.0),
-                        execute=dict(mode="finite", seconds=0.0),
+                        execute=dict(mode="finite", seconds=0.0, max_scans=0),
                         zmq=dict(endpoint="tcp://127.0.0.1:5555"),
                         rdma=dict(remote_address="", local_address="", device="", ring_memory="gpu",
                                   ring_mib=64, max_batch=512, timeout=10.0),
                         writer=dict(enabled=False, output_dir="/data", name_pattern="series_$id",
                                     format="nxmx", images_per_file=1000000, staging_batches=4),
-                        encoder=dict(enabled=False, keep=1))
+                        encoder=dict(enabled=False, keep=1),
+                        frame_average=dict(enabled=False, window_s=0.1, live_every=0.1,
+                                           viewer_port=8050, viewer_host="127.0.0.1",
+                                           out_dir="out", live_endpoint=""))
         for name, values in defaults.items():
             given = getattr(self, name)
             if not isinstance(given, dict) or set(given) - set(values):
@@ -53,6 +58,11 @@ class PipelineConfig:
                 raise ValueError("scan dimensions must be positive int32 values")
         if self.execute["mode"] not in ("finite", "service") or self.execute["seconds"] < 0:
             raise ValueError("execute requires finite/service mode and nonnegative seconds")
+        max_scans = self.execute["max_scans"]
+        if type(max_scans) is not int or max_scans < 0:
+            raise ValueError("execute.max_scans must be a nonnegative integer")
+        if max_scans and self.execute["mode"] != "service":
+            raise ValueError("execute.max_scans requires service mode")
         if not 0 <= self.detector["bf_radius"] <= 136 or not 0 <= self.detector["adf_inner"] <= self.detector["adf_outer"] <= 136:
             raise ValueError("Invalid BF/ADF radii")
         if not self.zmq["endpoint"]:
@@ -84,6 +94,25 @@ class PipelineConfig:
             raise ValueError("encoder.enabled must be true or false")
         if type(self.encoder["keep"]) is not int or self.encoder["keep"] < 0:
             raise ValueError("encoder.keep must be a nonnegative integer")
+        frame_average = self.frame_average
+        if type(frame_average["enabled"]) is not bool:
+            raise ValueError("frame_average.enabled must be true or false")
+        for key in ("window_s", "live_every"):
+            value = frame_average[key]
+            if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"frame_average.{key} must be positive and finite")
+        if type(frame_average["viewer_port"]) is not int or not 0 <= frame_average["viewer_port"] <= 65535:
+            raise ValueError("frame_average.viewer_port must be between 0 and 65535")
+        if not isinstance(frame_average["viewer_host"], str) or not frame_average["viewer_host"]:
+            raise ValueError("frame_average.viewer_host must be a non-empty string")
+        if not isinstance(frame_average["out_dir"], str) or not frame_average["out_dir"]:
+            raise ValueError("frame_average.out_dir must be a non-empty path")
+        if not isinstance(frame_average["live_endpoint"], str):
+            raise ValueError("frame_average.live_endpoint must be a string")
+        if (frame_average["enabled"] and frame_average["viewer_port"]
+                and self.parallax["enabled"]
+                and frame_average["viewer_port"] == self.parallax["viewer_port"]):
+            raise ValueError("Frame-average and parallax viewers need different ports")
         if self.transport == "rdma":
             host, sep, port = rdma["remote_address"].rpartition(":")
             if not host or not sep or not port.isdigit() or not 1 <= int(port) <= 65535 or not rdma["local_address"]:
