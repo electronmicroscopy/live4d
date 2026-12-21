@@ -10,19 +10,54 @@ DEFAULTS = dict(
     accumulate="scan", pass_average=1.0, save_passes=False, save_passes_dtype="float32",
     out_dir="out", live_endpoint="", live_every=0.2, live_every_rows=0,
     viewer_port=0, viewer_host="127.0.0.1",
-    compute_obf=False, precompute_obf_weights=False, obf_share=0.4,
+    compute_direct_ptycho=False, precompute_direct_ptycho_weights=False, direct_ptycho_share=0.4,
     sync=None, render_bin=1, phase_flip_polarity="phase", phase_flip_keep_amplitude=None,
     autotune="off", autotune_params=("c10", "c12", "rotation"), autotune_share=0.25,
     autotune_every=2.0, autotune_rows=0)
 
+#: settings renamed since a release: the old names still load (their flags too), with a message
+RENAMED = dict(compute_obf="compute_direct_ptycho", obf_share="direct_ptycho_share",
+               precompute_obf_weights="precompute_direct_ptycho_weights")
+
+
+def _deprecated(old, new):
+    print(f"[parallax] {old} is deprecated: use {new}", flush=True)
+
+
+def rename_settings(settings):
+    """`settings` with the deprecated names (`RENAMED`) replaced; giving both names is an error."""
+    settings = dict(settings)
+    for old, new in RENAMED.items():
+        if old in settings:
+            if new in settings:
+                raise ValueError(f"parallax.{old} is the old name of parallax.{new}: give one")
+            _deprecated(f"parallax.{old}", f"parallax.{new}")
+            settings[new] = settings.pop(old)
+    return settings
+
+
+def rename_flags(argv):
+    """`argv` with the flags of the deprecated names (`--compute-obf`, `--obf-share=…`) replaced."""
+    flags = {"--" + old.replace("_", "-"): "--" + new.replace("_", "-")
+             for old, new in RENAMED.items()}
+    out = []
+    for arg in argv:
+        name, eq, value = arg.partition("=")
+        if name in flags:
+            _deprecated(name, flags[name])
+            arg = flags[name] + eq + value
+        out.append(arg)
+    return out
+
 
 def validate(settings):
+    settings = rename_settings(settings) if isinstance(settings, dict) else settings
     if not isinstance(settings, dict) or set(settings) - DEFAULTS.keys():
         raise ValueError("Invalid parallax settings")
     values = DEFAULTS | settings
     for key in ("enabled", "flip_cols", "subtract_frame_mean", "phase_flip", "dc_correct",
-                "normalize", "coverage", "band_limit", "save_passes", "compute_obf",
-                "precompute_obf_weights"):
+                "normalize", "coverage", "band_limit", "save_passes", "compute_direct_ptycho",
+                "precompute_direct_ptycho_weights"):
         if type(values[key]) is not bool:
             raise ValueError(f"parallax.{key} must be true or false")
     required = ("energy", "semiangle", "angular_sampling", "scan_sampling", "defocus", "rotation")
@@ -65,11 +100,12 @@ def validate(settings):
         raise ValueError("parallax.pass_average requires accumulate: swap")
     if values["save_passes"] and values["accumulate"] == "scan":
         raise ValueError("parallax.save_passes requires repeated accumulation")
-    share = values["obf_share"]
+    share = values["direct_ptycho_share"]
     if type(share) not in (int, float) or not 0 < share <= 1:
-        raise ValueError("parallax.obf_share must be in (0, 1]")
-    if (values["compute_obf"] or values["precompute_obf_weights"]) and values["accumulate"] != "latest":
-        raise ValueError("parallax OBF requires accumulate: latest")
+        raise ValueError("parallax.direct_ptycho_share must be in (0, 1]")
+    if values["accumulate"] != "latest" and (
+            values["compute_direct_ptycho"] or values["precompute_direct_ptycho_weights"]):
+        raise ValueError("parallax direct ptychography requires accumulate: latest")
     if values["autotune"] not in ("off", "measure", "follow"):
         raise ValueError("parallax.autotune must be off, measure or follow")
     params = values["autotune_params"]

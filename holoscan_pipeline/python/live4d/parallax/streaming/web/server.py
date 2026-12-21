@@ -28,8 +28,9 @@ Endpoints (all GET):
     /npy             ?seq&ch: one channel at full resolution, as .npy
     /params          GET the live control's state; POST {name: value, …, "mode": …, name: bool}
                      or {"reset": true} to change the running reconstruction (run.py
-                     --viewer-port); name: bool sets a switch (parallax: "obf_weights") or starts
-                     and stops a channel computed only while shown (parallax: "obf")
+                     --viewer-port); name: bool sets a switch (parallax: "direct_ptycho_weights") or
+                     starts and stops a channel computed only while shown (parallax:
+                     "direct_ptycho")
 """
 
 from __future__ import annotations
@@ -57,7 +58,8 @@ _PCT = (0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 95.0, 98.0, 99.0, 99.5, 99.9, 99.95)
 
 def complete_rows(meta: dict, channel: str):
     """[r0, r1) of a partly filled channel's finished rows: the snapshot's `complete_rows`, or a
-    channel's own `complete_rows_<channel>` (parallax's OBF while it covers the scan)."""
+    channel's own `complete_rows_<channel>` (parallax's direct ptychography while it covers the
+    scan)."""
     return meta.get(f"complete_rows_{channel}", meta.get("complete_rows"))
 
 

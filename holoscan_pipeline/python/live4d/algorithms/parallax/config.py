@@ -179,9 +179,10 @@ def add_readout_args(p) -> None:
     g.add_argument("--band-limit", action="store_true",
                    help="Clamp the low-pass at the parallax band limit 2*alpha/lambda.")
     g.add_argument("--phase-flip-polarity", choices=("phase", "bright_field"), default="phase",
-                   help="The phase-flipped channel's sign (and OBF's, to match): phase = "
-                        "sign(sin chi), phase contrast positive; bright_field = its negative, "
-                        "scatterers dark as in the raw bright field (the shadow montage's).")
+                   help="The phase-flipped channel's sign (and direct ptychography's, to match): "
+                        "phase = sign(sin chi), phase contrast positive; bright_field = its "
+                        "negative, scatterers dark as in the raw bright field (the shadow "
+                        "montage's).")
     g.add_argument("--phase-flip-keep-amplitude", type=_q_or_auto, default=None, metavar="Q|auto",
                    help="Leave the amplitude-dominated low frequencies unflipped: where the "
                         "flip's first lobe would invert the raw contrast, multiply it by "
@@ -189,8 +190,9 @@ def add_readout_args(p) -> None:
                         "overfocus correction, in physical units). Q = q_c in 1/Å; auto = "
                         "1/sqrt(4 lambda |C10|), where |sin chi| = |cos chi|.")
     g.add_argument("--render-bin", type=int, default=1, metavar="B",
-                   help="Average the live channels and saved images (OBF included) over B x B "
-                        "output pixels, after the filters. B must divide the output grid.")
+                   help="Average the live channels and saved images (direct ptychography included) "
+                        "over B x B output pixels, after the filters. B must divide the output "
+                        "grid.")
 
 
 def _q_or_auto(value: str):

@@ -15,10 +15,10 @@ the reconstruction uses, and no feedback runs through it.
   geometry in use is applied through the same path as the viewer's requests (`apply`): the
   reconstruction re-renders and the sliders move. A slider moved by hand drops back to measure.
 
-Like OBF's tracker (`live4d.parallax.obf`), it has no thread: its owner (`BatchSink.feed`,
-`ParallaxRuntime.idle`) calls `step(budget_s)` inside the parallax callbacks, on the runtime
-stream, and a fit advances by units of work of a few ms (a chunk of positions summed into the
-group images; one shift iteration; the fit) within that budget.
+Like direct ptychography's tracker (`live4d.parallax.direct_ptycho`), it has no thread: its owner
+(`BatchSink.feed`, `ParallaxRuntime.idle`) calls `step(budget_s)` inside the parallax callbacks, on
+the runtime stream, and a fit advances by units of work of a few ms (a chunk of positions summed
+into the group images; one shift iteration; the fit) within that budget.
 
 It measures whatever dominates the low spatial frequencies (a support film rather than particles
 on it), needs a defocus of several depths of field, and fails on periodic crystals near focus:

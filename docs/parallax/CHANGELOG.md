@@ -11,6 +11,12 @@ named below are there too, in [`sessions/`](https://github.com/kucukogluberk/EM_
 Commissioning, live aberration fitting and the shadow-montage conventions; a getting-started
 guide ([GETTING_STARTED.md](GETTING_STARTED.md)).
 
+- **OBF is now called direct ptychography:** `compute_direct_ptycho`,
+  `precompute_direct_ptycho_weights`, `direct_ptycho_share` and their flags replace `compute_obf`,
+  `precompute_obf_weights` and `obf_share`, which still load with a message. The live channel is
+  `direct_ptycho`, its metadata `direct_ptycho_*` and its file `parallax_direct_ptycho.npy`: scripts
+  that read `obf` or `parallax_obf.npy` need the new names. The code is in
+  `algorithms/direct_ptycho/`. The method is unchanged; the entries below keep the old name.
 - **Calibration numerics:** `live4d/algorithms/parallax/calibration.py` now holds them,
   shared by the tools and the live fit. Additions:
   - a fixed handedness (`fit_geometry(flip_cols=)`): det M tells it only while

@@ -1,7 +1,7 @@
-"""Time live OBF (live4d.algorithms.obf): the setup, the per-frame deposit and the readout.
+"""Time live direct ptychography: the setup, the per-frame deposit and the readout.
 
-    python -m live4d.parallax.scripts.bench_obf          # binned and unbinned, here
-    python -m live4d.parallax.scripts.bench_obf --preset binned --batch 512 1024 2048 --device cuda
+    python -m live4d.parallax.scripts.bench_direct_ptycho          # binned and unbinned, here
+    python -m live4d.parallax.scripts.bench_direct_ptycho --preset binned --device cuda
 
 The presets are the 2026-10-20 Gd2O3 recordings' geometry (200 kV, 30 mrad, a 4.8° rotation,
 C12 17 Å): binned 96² frames at 1.066 mrad/px (about 2,500 bright-field pixels) and unbinned 192²
@@ -26,7 +26,7 @@ import time
 import numpy as np
 import torch
 
-from live4d.algorithms.obf.core import ObfSetup, normalize
+from live4d.algorithms.direct_ptycho.core import DirectPtychoSetup, normalize
 from live4d.algorithms.parallax.engine import preprocess_geometry
 
 PRESETS = {  # detector, angular sampling (mrad/px), detector rate (kHz)
@@ -61,8 +61,8 @@ def geometry(preset: str, scan, upsampling: int):
         probe_center=(det[0] / 2 - 0.14, det[1] / 2 + 0.41), flip_cols=True)
 
 
-def _breakdown(setup: ObfSetup, values, pos, device, repeats) -> dict:
-    """Where one sub-batch's time goes (the steps of `ObfSetup.deposit`, timed apart)."""
+def _breakdown(setup: DirectPtychoSetup, values, pos, device, repeats) -> dict:
+    """Where one sub-batch's time goes (the steps of `DirectPtychoSetup.deposit`, timed apart)."""
     v, p = values[:setup._batch], pos[:setup._batch]
     q_rows, q_cols = setup._q
     base, fraction = setup._place if setup.placement == "patch" else (None, None)
@@ -96,7 +96,7 @@ def bench(device: str, preset: str, scan, upsampling: int, batches, repeats: int
     geo = geometry(preset, scan, upsampling)
     _sync(dev)
     t0 = time.perf_counter()
-    setup = ObfSetup.build(geo, device=dev, fft_sizes=fft_sizes,
+    setup = DirectPtychoSetup.build(geo, device=dev, fft_sizes=fft_sizes,
                            **({"margin": None} if full_band else {}))
     _sync(dev)
     t_setup = time.perf_counter() - t0
@@ -138,7 +138,8 @@ def bench(device: str, preset: str, scan, upsampling: int, batches, repeats: int
 def build_parser() -> argparse.ArgumentParser:
     """The command-line interface (also rendered into docs/parallax/CLI.md)."""
     p = argparse.ArgumentParser(
-        prog="python -m live4d.parallax.scripts.bench_obf", description=__doc__.splitlines()[0])
+        prog="python -m live4d.parallax.scripts.bench_direct_ptycho",
+        description=__doc__.splitlines()[0])
     p.add_argument("--device", nargs="+", default=None,
                    help="Devices to time (default: cuda or mps where available, else cpu).")
     p.add_argument("--preset", nargs="+", choices=list(PRESETS), default=list(PRESETS),
@@ -152,8 +153,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fft-sizes", action="store_true",
                    help="Round the canvas's pixels per field of view up to 2^a 3^b 5^c sizes.")
     p.add_argument("--full-band", action="store_true",
-                   help="Patches holding OBF's whole band (quantem's patch_margin=None) instead "
-                        "of the output grid's band (the default, 2-4x faster per frame).")
+                   help="Patches holding the method's whole band (quantem's patch_margin=None) "
+                        "instead of the output grid's band (the default, 2-4x faster per frame).")
     return p
 
 

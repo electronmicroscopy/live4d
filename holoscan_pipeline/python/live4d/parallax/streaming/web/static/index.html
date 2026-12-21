@@ -214,14 +214,14 @@ function chan() {                    // the channel shown: the one chosen, once 
   const names = S.shown ? S.shown.names : [];
   return !S.shown || names.includes(S.base) ? S.base : defaultChannel(names);
 }
-// channels computed only while shown (the live control's, e.g. OBF): {name: {label, active, available}}
+// channels computed only while shown (the live control's, e.g. direct ptychography): {name: {label, active, available}}
 function onDemand() { return Object.fromEntries(((T.state && T.state.channels) || []).map((c) => [c.name, c])); }
-const CHANNEL_LABELS = {parallax: "parallax", phase_flipped: "parallax, phase-flipped", obf: "OBF",
+const CHANNEL_LABELS = {parallax: "parallax", phase_flipped: "parallax, phase-flipped", direct_ptycho: "direct ptychography",
                         coverage: "coverage"};
 function chanLabel(n) { const c = onDemand()[n]; return c ? c.label : CHANNEL_LABELS[n] || n; }
 // the channel shown when none is chosen: the phase-flipped parallax image, where there is one
 // show channel `name`: manual contrast limits belong to the channel they were set on, since the
-// channels' values differ by orders of magnitude (parallax sums counts, OBF is in radians)
+// channels' values differ by orders of magnitude (parallax sums counts, direct ptychography is in radians)
 function useChannel(name) {
   if (name === S.base) return;
   if (S.base) S.contrastBy[S.base] = S.cmode === "manual" ? [S.mLo, S.mHi] : null;
@@ -992,7 +992,7 @@ function buildTune() {
   const sel = $("mode"); sel.innerHTML = "";
   for (const m of T.state.modes) { const o = document.createElement("option"); o.value = o.textContent = m; sel.appendChild(o); }
   const sw = $("switches"); sw.innerHTML = "";
-  for (const s of T.state.switches || []) {       // on/off options, e.g. parallax's OBF
+  for (const s of T.state.switches || []) {       // on/off options, e.g. parallax's direct ptychography
     const lab = document.createElement("label"); lab.className = "row"; lab.style.margin = "0"; lab.title = s.title || "";
     lab.innerHTML = `<input type="checkbox" data-switch="${s.name}"> ${s.label}` +
       ` <span class="swdot" data-switch-state="${s.name}"></span>`;

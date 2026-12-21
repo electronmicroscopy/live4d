@@ -387,9 +387,10 @@ class ParallaxAccumulator:
         self._fill_min = torch.full((), _NO_ID, dtype=torch.long, device=self.device)
         self._store: torch.Tensor | None = None     # "latest": newest raw BF values per position
         self._store_kind: str | None = None
-        # OBF and autotune ("latest"): trackers (live4d.parallax.obf, .autotune) their owner steps
-        # read the store; the hot path only hands them the batch's ids, on the host.
-        self.obf = None
+        # direct ptychography and autotune ("latest"): trackers (live4d.parallax.direct_ptycho,
+        # .autotune) their owner steps read the store; the hot path only hands them the batch's ids,
+        # on the host.
+        self.direct_ptycho = None
         self.autotune = None
 
         # Passes (one scan of the area each, in raster order): "reset" / "swap" restart the image
@@ -535,11 +536,11 @@ class ParallaxAccumulator:
         if self.wrap_ids:
             idx = idx + self._id_offset
         self._max_id = torch.maximum(self._max_id, idx.max())
-        if self.obf is not None or self.autotune is not None:
+        if self.direct_ptycho is not None or self.autotune is not None:
             # the trackers' marks, on the host (live ids arrive there)
             host = ids.cpu().numpy() if isinstance(ids, torch.Tensor) else np.asarray(ids)
             host = host.astype(np.int64) + (self._id_offset if self.wrap_ids else 0)
-            for tracker in (self.obf, self.autotune):
+            for tracker in (self.direct_ptycho, self.autotune):
                 if tracker is not None:
                     tracker.mark(host)
         return idx
@@ -658,8 +659,8 @@ class ParallaxAccumulator:
         self._row_source = self._rows_from(shifts)
         self._sources = self._sources_from(shifts)
         self._readout = None                                   # χ of the phase flip
-        if self.obf is not None:
-            self.obf.set_geometry(geometry)                    # rebuilt by its next steps
+        if self.direct_ptycho is not None:
+            self.direct_ptycho.set_geometry(geometry)                    # rebuilt by its next steps
         self.out.zero_()
         if self.accumulate == "latest" and self._store is not None:
             held = torch.nonzero(self._visits > 0).squeeze(1)
@@ -847,22 +848,23 @@ class ParallaxAccumulator:
             meta["late_frames"] = self.late_frames
         if self.autotune is not None:     # the live fit of the geometry
             meta.update(self.autotune.meta())
-        if self.obf is not None:          # OBF's latest image, as it is (never waited for)
-            meta.update(self.obf.meta())
-            if self.obf.enabled:
-                # until OBF covers every frame held, the phase-flipped image stands in for the rest
+        if self.direct_ptycho is not None:     # its latest image, as it is (never waited for)
+            meta.update(self.direct_ptycho.meta())
+            if self.direct_ptycho.enabled:
+                # until direct ptychography covers every frame held, the phase-flipped image stands
+                # in for the rest
                 standin = stack[names.index("phase_flipped" if "phase_flipped" in names
                                             else "parallax")]
-                image, rows = self.obf.compose(standin)
+                image, rows = self.direct_ptycho.compose(standin)
                 stack = np.concatenate((stack, image[None]))
-                names.append("obf")
+                names.append("direct_ptycho")
                 if rows is not None:
-                    meta["complete_rows_obf"] = rows
+                    meta["complete_rows_direct_ptycho"] = rows
         if self.render_bin > 1:
             b = self.render_bin
             stack = self.binned(stack)
             meta["render_bin"] = b
-            for key in ("complete_rows", "complete_rows_obf"):
+            for key in ("complete_rows", "complete_rows_direct_ptycho"):
                 if key in meta:                  # the binned rows made only of complete rows
                     r0, r1 = meta[key]
                     meta[key] = [-(-r0 // b), max(-(-r0 // b), r1 // b)]
@@ -878,18 +880,19 @@ class ParallaxAccumulator:
 
     def images(self) -> dict[str, np.ndarray]:
         """Every saved image as host arrays: the raw sum plus the readout channels (for "reset" /
-        "swap", of the last completed pass once there is one), and OBF's latest image, each
-        averaged over render_bin × render_bin blocks."""
+        "swap", of the last completed pass once there is one), and direct ptychography's latest
+        image, each averaged over render_bin × render_bin blocks."""
         out = {"raw": self.result()}
         out.update({k: v.float().cpu().numpy() for k, v in self.completed_channels().items()})
-        image = self.obf.image() if self.obf is not None else None
+        image = self.direct_ptycho.image() if self.direct_ptycho is not None else None
         if image is not None:
-            out["obf"] = image
+            out["direct_ptycho"] = image
         return {k: self.binned(v) for k, v in out.items()}
 
     def close(self) -> None:
-        """Stop what follows the accumulator (OBF, autotune) and free its buffers."""
-        for tracker in (self.obf, self.autotune):
+        """Stop what follows the accumulator (direct ptychography, autotune) and free its
+        buffers."""
+        for tracker in (self.direct_ptycho, self.autotune):
             if tracker is not None:
                 tracker.close()
 

@@ -28,7 +28,7 @@ class ParallaxRuntime:
         self._closed = False
         self.control = None
         self.saved_revision = 0
-        self.saved_obf = None
+        self.saved_direct_ptycho = None
         self.rounds = 0
         self.active = False
 
@@ -87,7 +87,7 @@ class ParallaxRuntime:
             self.sink = BatchSink(acc, live_publisher=self.publisher,
                                   live_every=self.settings["live_every"],
                                   live_every_rows=self.settings["live_every_rows"],
-                                  obf_share=self.settings["obf_share"],
+                                  direct_ptycho_share=self.settings["direct_ptycho_share"],
                                   autotune_share=self.settings["autotune_share"])
             self.rounds += 1
             self.active = True
@@ -96,15 +96,15 @@ class ParallaxRuntime:
 
     def idle(self, period_s):
         """Between batches (the live branch's tick, the offline replay after its last frame):
-        apply queued tuning, then advance the live fit and OBF by their shares of `period_s`
-        (none: tuning only), publishing when either finished something."""
+        apply queued tuning, then advance the live fit and direct ptychography by their shares of
+        `period_s` (none: tuning only), publishing when either finished something."""
         with ACC_LOCK:
             if self.queued_control is not None:
                 self.queued_control.apply_pending()
             acc = self.sink.acc if self.sink is not None else self.acc
             changed = False
             for name, share in (("autotune", self.settings["autotune_share"]),
-                                ("obf", self.settings["obf_share"])):
+                                ("direct_ptycho", self.settings["direct_ptycho_share"])):
                 follower = getattr(acc, name, None)
                 if follower is not None and period_s > 0 and share > 0:
                     changed |= bool(follower.step(period_s * share))
@@ -136,16 +136,17 @@ class ParallaxRuntime:
             tracker = getattr(self.acc, "autotune", None)
             if tracker is not None:
                 print(tracker.summary(), flush=True)
-            obf = getattr(self.acc, "obf", None)
-            if obf is not None and obf.enabled and not interrupted \
+            direct_ptycho = getattr(self.acc, "direct_ptycho", None)
+            if direct_ptycho is not None and direct_ptycho.enabled and not interrupted \
                     and self.config.execute["mode"] == "finite":
                 # the last chance in a finite run; in service mode the next START may come at
                 # once, and the tick keeps refining the image between scans instead
-                print(f"[obf] finishing the image of every frame held ({100 * obf.coverage:.0f}% "
-                      f"covered at END) …", flush=True)
+                print(f"[direct_ptycho] finishing the image of every frame held "
+                      f"({100 * direct_ptycho.coverage:.0f}% covered at END) …", flush=True)
                 started = time.perf_counter()
-                obf.finalize()
-                print(f"[obf] finished in {time.perf_counter() - started:.2f} s", flush=True)
+                direct_ptycho.finalize()
+                print(f"[direct_ptycho] finished in {time.perf_counter() - started:.2f} s",
+                      flush=True)
             if interrupted:
                 print("[parallax] interrupted acquisition; saving partial results", flush=True)
             self.algorithm.save(self.acc, self.args.out_dir, tag=f"scan{self.rounds:03d}")
@@ -154,14 +155,15 @@ class ParallaxRuntime:
                                  final=interrupted or self.args.accumulate == "scan"
                                  or self.config.execute["mode"] == "finite")
             self.saved_revision = self.control.revision if self.control else 0
-            self.saved_obf = self._obf_stamp()
+            self.saved_direct_ptycho = self._direct_ptycho_stamp()
             self.active = False
 
-    def _obf_stamp(self):
-        """When OBF's image was made (None without one): it may be refined after a save."""
+    def _direct_ptycho_stamp(self):
+        """When direct ptychography's image was made (None without one): it may be refined after a
+        save."""
         acc = self.control.acc if self.control is not None else self.acc
-        obf = getattr(acc, "obf", None)
-        return obf._image_time if obf is not None and obf.image() is not None else None
+        tracker = getattr(acc, "direct_ptycho", None)
+        return tracker._image_time if tracker is not None and tracker.image() is not None else None
 
     def close(self):
         if self._closed:
@@ -178,8 +180,9 @@ class ParallaxRuntime:
                 with torch.cuda.device(self.args.device):
                     torch.cuda.synchronize()
             tuned = self.control is not None and self.control.revision != self.saved_revision
-            # OBF refined after the last save (service mode's ticks, the offline viewer's idle loop)
-            refined = self.rounds and self._obf_stamp() != self.saved_obf
+            # direct ptychography refined after the last save (service mode's ticks, the offline
+            # viewer's idle loop)
+            refined = self.rounds and self._direct_ptycho_stamp() != self.saved_direct_ptycho
             if (tuned or refined) and not self.active:
                 with ACC_LOCK:
                     if self.control is not None:
@@ -196,7 +199,7 @@ class ParallaxRuntime:
                 accs = (self.acc, self.control.acc if self.control is not None else None)
                 for acc in {id(a): a for a in accs if a is not None}.values():
                     if hasattr(acc, "close"):
-                        acc.close()                  # what follows it (OBF) stops
+                        acc.close()                  # what follows it (direct ptychography) stops
         finally:
             if self.viewer is not None:
                 self.viewer.shutdown()

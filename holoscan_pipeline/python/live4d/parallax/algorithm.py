@@ -27,6 +27,7 @@ from live4d.algorithms.parallax.engine import (
     ParallaxAccumulator,
     preprocess_geometry,
 )
+from live4d.parallax.settings import rename_flags
 
 
 class ParallaxAlgorithm(Algorithm):
@@ -53,28 +54,30 @@ class ParallaxAlgorithm(Algorithm):
                  "frame-to-frame changes in beam intensity. Default: off, the mean is kept.")
         add_readout_args(parser)  # --no-phase-flip/--no-dc-correct/--normalize/filters
         o = parser.add_argument_group(
-            "optimum bright field (OBF direct ptychography, beside parallax; --accumulate latest)")
+            "direct ptychography (OBF weighting, beside parallax; --accumulate latest)")
         o.add_argument(
-            "--precompute-obf-weights", action="store_true",
-            help="Build OBF's weights (its Gram: they depend on the probe, the bright-field "
-                 "pixels, the rotation and the output grid, not on the data) from the start and "
-                 "again after every retune, a step at a time beside the frames, so that choosing "
-                 "OBF in the viewer's channel list needs only a sweep of the frames held. The "
-                 "viewer's 'OBF weights' checkbox.")
+            "--precompute-direct-ptycho-weights", action="store_true",
+            help="Build direct ptychography's weights (its Gram: they depend on the probe, the "
+                 "bright-field pixels, the rotation and the output grid, not on the data) from the "
+                 "start and again after every retune, a step at a time beside the frames, so that "
+                 "choosing it in the viewer's channel list needs only a sweep of the frames held. "
+                 "The viewer's 'direct ptychography weights' checkbox.")
         o.add_argument(
-            "--compute-obf", action="store_true",
-            help="Reconstruct OBF from the start, as choosing it in the viewer's channel list "
-                 "does: the live channel `obf` and parallax_obf.npy, on the parallax output "
-                 "grid, for a run without a viewer. It follows the frames the store holds within "
-                 "--obf-share of the branch's time; slower than the frames, it lags and shows "
-                 "each position's newest frame.")
+            "--compute-direct-ptycho", action="store_true",
+            help="Reconstruct direct ptychography from the start, as choosing it in the viewer's "
+                 "channel list does: the live channel `direct_ptycho` and "
+                 "parallax_direct_ptycho.npy, on the parallax output grid, for a run without a "
+                 "viewer. It follows the frames the store holds within --direct-ptycho-share of "
+                 "the branch's time; slower than the frames, it lags and shows each position's "
+                 "newest frame.")
         o.add_argument(
-            "--obf-share", type=float, default=0.4, metavar="F",
-            help="The share of the parallax branch's time OBF may take, on its stream: after each "
-                 "batch, this fraction of the time since the previous one (0.5-50 ms), saved up "
-                 "into steps of 8 ms, and of the live tick's period once no batch comes. Live, the "
-                 "share shrinks while the branch is busy. OBF keeps up with the frames when its "
-                 "rate times this share exceeds the frame rate.")
+            "--direct-ptycho-share", type=float, default=0.4, metavar="F",
+            help="The share of the parallax branch's time direct ptychography may take, on its "
+                 "stream: after each batch, this fraction of the time since the previous one "
+                 "(0.5-50 ms), saved up into steps of 8 ms, and of the live tick's period once no "
+                 "batch comes. Live, the share shrinks while the branch is busy. Direct "
+                 "ptychography keeps up with the frames when its rate times this share exceeds the "
+                 "frame rate.")
 
         a = parser.add_argument_group(
             "live aberration fitting (autotune, beside parallax; --accumulate latest)")
@@ -92,7 +95,8 @@ class ParallaxAlgorithm(Algorithm):
             help="What follow mode applies: c10, c12 (C12 with phi12) and/or rotation.")
         a.add_argument(
             "--autotune-share", type=float, default=0.25, metavar="F",
-            help="The share of the parallax branch's time the fit may take, as --obf-share.")
+            help="The share of the parallax branch's time the fit may take, as "
+                 "--direct-ptycho-share.")
         a.add_argument(
             "--autotune-every", type=float, default=2.0, metavar="S",
             help="Seconds between the starts of two fits.")
@@ -103,14 +107,14 @@ class ParallaxAlgorithm(Algorithm):
 
     def preprocess_argv(self, argv: list[str]) -> list[str]:
         # `--defocus -1.5e4` etc.: scientific-notation negatives read as flags otherwise.
-        return join_negative_floats(argv)
+        return join_negative_floats(rename_flags(argv))
 
     def check_args(self, args: argparse.Namespace) -> list[str]:
         problems = missing_acquisition_args(args)
-        for flag in ("compute_obf", "precompute_obf_weights"):
+        for flag in ("compute_direct_ptycho", "precompute_direct_ptycho_weights"):
             if getattr(args, flag, False) and getattr(args, "accumulate", "scan") != "latest":
-                problems.append(f"--{flag.replace('_', '-')} needs --accumulate latest (OBF "
-                                f"follows the frames its store holds)")
+                problems.append(f"--{flag.replace('_', '-')} needs --accumulate latest (direct "
+                                f"ptychography follows the frames its store holds)")
         if getattr(args, "autotune", "off") != "off" and \
                 getattr(args, "accumulate", "scan") != "latest":
             problems.append("--autotune needs --accumulate latest (it fits the frames its store "
@@ -170,9 +174,9 @@ class ParallaxAlgorithm(Algorithm):
                   f"ingest stores 32-bit)", flush=True)
             if getattr(args, "autotune", "off") != "off":
                 self._attach_autotune(acc, args)
-            if getattr(args, "compute_obf", False) or \
-                    getattr(args, "precompute_obf_weights", False):
-                self._attach_obf(acc, args, itemsize=itemsize)
+            if getattr(args, "compute_direct_ptycho", False) or \
+                    getattr(args, "precompute_direct_ptycho_weights", False):
+                self._attach_direct_ptycho(acc, args, itemsize=itemsize)
         elif mode in ("reset", "swap"):
             avg = getattr(args, "pass_average", 1.0)
             print(f"[parallax] accumulate={mode}: a fresh image per pass, the last completed pass "
@@ -181,17 +185,18 @@ class ParallaxAlgorithm(Algorithm):
         return acc
 
     @staticmethod
-    def _attach_obf(acc, args, itemsize: int = 2):
-        """Attach OBF's tracker to a `latest` accumulator (`acc.obf`); the sink steps it."""
-        from live4d.parallax.obf import ObfTracker     # torch-heavy, on demand
-        on = bool(getattr(args, "compute_obf", False))
-        tracker = ObfTracker(acc, enabled=on,
-                             precompute=bool(getattr(args, "precompute_obf_weights", False)),
-                             live_every=getattr(args, "live_every", 0.2))
-        print("[parallax] OBF: " + ("reconstructed beside parallax from the frames the store "
-                                    f"holds (with its own copy of them, "
-                                    f"~{acc.store_bytes(itemsize) / 1e6:,.0f} MB more)" if on
-                                    else "its weights are built beside parallax"), flush=True)
+    def _attach_direct_ptycho(acc, args, itemsize: int = 2):
+        """Attach direct ptychography's tracker to a `latest` accumulator (`acc.direct_ptycho`); the
+        sink steps it."""
+        from live4d.parallax.direct_ptycho import DirectPtychoTracker     # torch-heavy, on demand
+        on = bool(getattr(args, "compute_direct_ptycho", False))
+        tracker = DirectPtychoTracker(
+            acc, enabled=on, live_every=getattr(args, "live_every", 0.2),
+            precompute=bool(getattr(args, "precompute_direct_ptycho_weights", False)))
+        print("[parallax] direct ptychography: "
+              + (f"reconstructed beside parallax from the frames the store holds (with its own copy "
+                 f"of them, ~{acc.store_bytes(itemsize) / 1e6:,.0f} MB more)" if on
+                 else "its weights are built beside parallax"), flush=True)
         return tracker
 
     #: the runtime's way of applying a fit like the viewer's requests (`ParallaxRuntime._apply_fit`)
@@ -224,16 +229,17 @@ class ParallaxAlgorithm(Algorithm):
             return
         tracker.set_mode(args.autotune)
 
-    def _update_obf(self, acc, args) -> None:
-        """Bring the running accumulator's OBF in line with `args` (the switch and the channel)."""
+    def _update_direct_ptycho(self, acc, args) -> None:
+        """Bring the running accumulator's direct ptychography in line with `args` (the switch and
+        the channel)."""
         if acc is None or getattr(acc, "accumulate", None) != "latest":
             return
-        on = bool(getattr(args, "compute_obf", False))
-        weights = bool(getattr(args, "precompute_obf_weights", False))
-        tracker = getattr(acc, "obf", None)
+        on = bool(getattr(args, "compute_direct_ptycho", False))
+        weights = bool(getattr(args, "precompute_direct_ptycho_weights", False))
+        tracker = getattr(acc, "direct_ptycho", None)
         if tracker is None:
             if on or weights:
-                self._attach_obf(acc, args)
+                self._attach_direct_ptycho(acc, args)
             return
         tracker.set_precompute(weights)
         tracker.set_enabled(on)
@@ -241,12 +247,13 @@ class ParallaxAlgorithm(Algorithm):
     def live_switches(self, args: argparse.Namespace, acc: Accumulator | None) -> list[dict]:
         latest = args.accumulate == "latest"
         mode = getattr(args, "autotune", "off")
-        return [{"name": "obf_weights", "label": "OBF weights",
-                 "value": bool(getattr(args, "precompute_obf_weights", False)),
+        return [{"name": "direct_ptycho_weights", "label": "direct ptychography weights",
+                 "value": bool(getattr(args, "precompute_direct_ptycho_weights", False)),
                  "available": latest,
-                 "title": "build OBF's weights (its Gram) beside parallax, and again after a "
-                          "retune, so that choosing OBF in the channel list needs only a sweep "
-                          "of the frames held (parallax.precompute_obf_weights)"},
+                 "title": "build direct ptychography's weights (its Gram) beside parallax, and "
+                          "again after a retune, so that choosing it in the channel list needs "
+                          "only a sweep of the frames held "
+                          "(parallax.precompute_direct_ptycho_weights)"},
                 {"name": "autotune", "label": "fit aberrations", "value": mode != "off",
                  "available": latest,
                  "title": "fit C10, C12 and the rotation to the frames held every few seconds; "
@@ -259,7 +266,8 @@ class ParallaxAlgorithm(Algorithm):
                           "(parallax.autotune: follow)"}]
 
     def live_channels(self, args: argparse.Namespace, acc: Accumulator | None) -> list[dict]:
-        return [{"name": "obf", "label": "OBF", "active": bool(getattr(args, "compute_obf", False)),
+        return [{"name": "direct_ptycho", "label": "direct ptychography",
+                 "active": bool(getattr(args, "compute_direct_ptycho", False)),
                  "available": args.accumulate == "latest"}]
 
     # ── live tuning: C10, the rotation, and C12 as Cartesian components (like stigmators) ──
@@ -286,29 +294,32 @@ class ParallaxAlgorithm(Algorithm):
 
     def retune(self, acc: Accumulator, args: argparse.Namespace, values: dict) -> str:
         """C10 → --defocus, rotation → --rotation, (C12 a, C12 b) = C12 (cos 2φ12, sin 2φ12) →
-        --c12 / --phi12; then re-shift the running accumulator (`set_geometry`, after which OBF's
-        next steps rebuild its weights). "obf" starts or stops the OBF reconstruction
-        (the channel), "obf_weights" its weights' precomputation (the switch). "autotune" and
-        "autotune_follow" switch the live fit between off, measure and follow; values marked
-        `applied_by: autotune` are the fit's own, any other geometry change drops follow back
-        to measure."""
-        unknown = set(values) - {"c10", "rotation", "c12a", "c12b", "obf", "obf_weights",
-                                 "autotune", "autotune_follow", "applied_by"}
+        --c12 / --phi12; then re-shift the running accumulator (`set_geometry`, after which direct
+        ptychography's next steps rebuild its weights). "direct_ptycho" starts or stops the direct
+        ptychography reconstruction (the channel), "direct_ptycho_weights" its weights'
+        precomputation (the switch). "autotune" and "autotune_follow" switch the live fit between
+        off, measure and follow; values marked `applied_by: autotune` are the fit's own, any other
+        geometry change drops follow back to measure."""
+        unknown = set(values) - {"c10", "rotation", "c12a", "c12b", "direct_ptycho",
+                                 "direct_ptycho_weights", "autotune", "autotune_follow",
+                                 "applied_by"}
         if unknown:
             raise ValueError(f"not tunable: {', '.join(sorted(unknown))}")
         values = dict(values)
         notes = []
         by_fit = values.pop("applied_by", None) == "autotune"
-        obf, weights = values.pop("obf", None), values.pop("obf_weights", None)
+        direct_ptycho = values.pop("direct_ptycho", None)
+        weights = values.pop("direct_ptycho_weights", None)
         fit, follow = values.pop("autotune", None), values.pop("autotune_follow", None)
-        if (obf or weights) and args.accumulate != "latest":
-            raise ValueError("OBF needs accumulate latest: it follows the frames the store holds")
+        if (direct_ptycho or weights) and args.accumulate != "latest":
+            raise ValueError("direct ptychography needs accumulate latest: it follows the frames "
+                             "the store holds")
         if (fit or follow) and args.accumulate != "latest":
             raise ValueError("autotune needs accumulate latest: it fits the frames the store holds")
-        if obf is not None:
-            args.compute_obf = bool(obf)
+        if direct_ptycho is not None:
+            args.compute_direct_ptycho = bool(direct_ptycho)
         if weights is not None:
-            args.precompute_obf_weights = bool(weights)
+            args.precompute_direct_ptycho_weights = bool(weights)
         autotune = getattr(args, "autotune", "off")
         if fit is not None:
             autotune = ("follow" if autotune == "follow" else "measure") if fit else "off"
@@ -324,8 +335,8 @@ class ParallaxAlgorithm(Algorithm):
                          + self._retune_geometry(acc, args, values))
         if changed:
             self._update_autotune(acc, args)
-        if obf is not None or weights is not None:
-            self._update_obf(acc, args)
+        if direct_ptycho is not None or weights is not None:
+            self._update_direct_ptycho(acc, args)
         return "; ".join(notes)
 
     def _retune_geometry(self, acc: Accumulator, args: argparse.Namespace, values: dict) -> str:
@@ -345,24 +356,24 @@ class ParallaxAlgorithm(Algorithm):
         flags = [f"--defocus={float(args.defocus):.1f}", f"--rotation={float(args.rotation):.2f}"]
         if args.c12:
             flags += [f"--c12={float(args.c12):.1f}", f"--phi12={float(args.phi12 or 0.0):.1f}"]
-        if getattr(args, "precompute_obf_weights", False):
-            flags.append("--precompute-obf-weights")
+        if getattr(args, "precompute_direct_ptycho_weights", False):
+            flags.append("--precompute-direct-ptycho-weights")
         return flags
 
     # readout channel → saved file (the raw sum keeps its historical name)
     _FILES = {"raw": "parallax_recon.npy", "parallax": "parallax_corrected.npy",
               "phase_flipped": "parallax_phase_flipped.npy", "coverage": "parallax_coverage.npy",
-              "obf": "parallax_obf.npy"}
+              "direct_ptycho": "parallax_direct_ptycho.npy"}
 
     def save(self, acc: Accumulator, out_dir: Path, tag: str = "") -> None:
         """Save every readout channel; with a `tag` (continuous mode) also a numbered copy of each,
         so a session keeps all its scans while the plain names always hold the latest one.
-        OBF's latest image is saved as it is (the runtime finishes it first at the end of a
-        finite acquisition, `ObfTracker.finalize`)."""
+        Direct ptychography's latest image is saved as it is (the runtime finishes it first at the
+        end of a finite acquisition, `DirectPtychoTracker.finalize`)."""
         out_dir.mkdir(parents=True, exist_ok=True)
-        tracker = getattr(acc, "obf", None)
+        tracker = getattr(acc, "direct_ptycho", None)
         if tracker is not None and tracker.enabled:
-            print(f"[obf] saving its latest image ({tracker.state}, "
+            print(f"[direct_ptycho] saving its latest image ({tracker.state}, "
                   f"{100 * tracker.coverage:.0f}% of the frames held covered)", flush=True)
         images = acc.images() if hasattr(acc, "images") else {"raw": acc.result()}
         names = []

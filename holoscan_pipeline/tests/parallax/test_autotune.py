@@ -1,7 +1,8 @@
 """The live aberration fit (`live4d.parallax.autotune`) on simulated scans whose geometry is
 known: measure reports it, follow applies it (directly, and through the viewer's queued path),
 an invalid fit is never applied, it steps only inside its owners' calls within its budget and
-share (beside OBF), and the viewer's switches move it between off, measure and follow.
+share (beside direct ptychography), and the viewer's switches move it between off, measure and
+follow.
 
 The simulations are quadratic (C10, C12/φ12) with a column-flipped detector; the YAML starts
 detuned (C10 −800 Å for −1000 Å, rotation −12° for −15°, no C12 for 120 Å at 25°)."""
@@ -17,7 +18,7 @@ import pytest
 
 from live4d.algorithms.parallax.engine import ParallaxAccumulator, preprocess_geometry
 from live4d.parallax.autotune import AutotuneTracker
-from live4d.parallax.ingest.sink import ACC_LOCK, OBF_STEP_S, BatchSink
+from live4d.parallax.ingest.sink import ACC_LOCK, DIRECT_PTYCHO_STEP_S, BatchSink
 from live4d.parallax.tools.simulate_4dstem import SimParams, Simulation
 
 C10, C12, PHI12, ROT = -1000.0, 120.0, 25.0, -15.0
@@ -189,33 +190,33 @@ def test_an_invalid_fit_is_never_applied(tmp_path):
     runtime.close()
 
 
-def test_the_sink_steps_autotune_then_obf_one_per_batch(sim96):
-    """Each follower saves up its own share of the intervals into steps of OBF_STEP_S, at most
-    one steps per batch (autotune first), and the load scale applies to both."""
-    from live4d.parallax.obf import ObfTracker
+def test_the_sink_steps_autotune_then_direct_ptycho_one_per_batch(sim96):
+    """Each follower saves up its own share of the intervals into steps of DIRECT_PTYCHO_STEP_S, at
+    most one steps per batch (autotune first), and the load scale applies to both."""
+    from live4d.parallax.direct_ptycho import DirectPtychoTracker
 
     p, g, frames = sim96
     acc = ParallaxAccumulator(_geometry(p, g), device="cpu", accumulate="latest", wrap_ids=True)
     fit = AutotuneTracker(acc, mode="measure")
-    obf = ObfTracker(acc, enabled=False)
+    direct_ptycho = DirectPtychoTracker(acc, enabled=False)
     calls = []
     fit.step = lambda budget: calls.append(("autotune", budget)) or False
-    obf.step = lambda budget: calls.append(("obf", budget)) or False
-    sink = BatchSink(acc, obf_share=0.4, autotune_share=0.4)
+    direct_ptycho.step = lambda budget: calls.append(("direct_ptycho", budget)) or False
+    sink = BatchSink(acc, direct_ptycho_share=0.4, autotune_share=0.4)
     try:
         assert sink._budget(0.25, 0.01, 0.0, False) == pytest.approx(0.0025)
         for k in range(4):                                         # 4 ms each per batch
             sink.feed(frames[k * 16:(k + 1) * 16], np.arange(k * 16, (k + 1) * 16),
                       interval_s=0.01, queued_s=0.0)
-        # batch 2: both reach 8 ms, autotune steps; batch 3: OBF (12 ms saved up); batch 4:
-        # autotune again
-        assert [c[0] for c in calls] == ["autotune", "obf", "autotune"]
+        # batch 2: both reach 8 ms, autotune steps; batch 3: direct ptychography (12 ms saved up);
+        # batch 4: autotune again
+        assert [c[0] for c in calls] == ["autotune", "direct_ptycho", "autotune"]
         assert [c[1] for c in calls] == [pytest.approx(0.008), pytest.approx(0.012),
                                          pytest.approx(0.008)]
-        assert OBF_STEP_S == pytest.approx(0.008)
-        sink.obf_scale = 0.0                                       # a busy branch: neither
+        assert DIRECT_PTYCHO_STEP_S == pytest.approx(0.008)
+        sink.direct_ptycho_scale = 0.0                             # a busy branch: neither
         sink.feed(frames[64:80], np.arange(64, 80), interval_s=0.01, queued_s=0.0)
-        assert fit.share_scale == 0 and obf.share_scale == 0 and len(calls) == 3
+        assert fit.share_scale == 0 and direct_ptycho.share_scale == 0 and len(calls) == 3
     finally:
         acc.close()
 
@@ -223,14 +224,14 @@ def test_the_sink_steps_autotune_then_obf_one_per_batch(sim96):
 def test_idle_gives_each_follower_its_share(tmp_path, sim96):
     p, g, frames = sim96
     runtime = _runtime(tmp_path, p, g, autotune="measure", autotune_share=0.25,
-                       compute_obf=True, obf_share=0.5)
+                       compute_direct_ptycho=True, direct_ptycho_share=0.5)
     runtime.start_series((96, 96), SCAN)
     calls = []
     runtime.acc.autotune.step = lambda b: calls.append(("autotune", b)) or False
-    runtime.acc.obf.step = lambda b: calls.append(("obf", b)) or False
+    runtime.acc.direct_ptycho.step = lambda b: calls.append(("direct_ptycho", b)) or False
     runtime.idle(0.1)
     runtime.idle(0.0)                                              # tuning only
-    assert calls == [("autotune", pytest.approx(0.025)), ("obf", pytest.approx(0.05))]
+    assert calls == [("autotune", pytest.approx(0.025)), ("direct_ptycho", pytest.approx(0.05))]
     runtime.finish_series()
     runtime.close()
 

@@ -9,8 +9,8 @@ import numpy as np
 from live4d.config import load_config
 from .runtime import ParallaxRuntime
 
-IDLE_PERIOD_S = 0.125    # while the viewer stays up after the replay, each idle step gives OBF and
-                         # autotune their shares of this (OBF's default 0.4: 50 ms)
+IDLE_PERIOD_S = 0.125    # while the viewer stays up after the replay, each idle step gives direct
+                         # ptychography and autotune their shares of this (by default 50 and 31 ms)
 
 
 def build_parser():
@@ -105,8 +105,9 @@ def main():
             replay(runtime, args.source, source_rate=args.source_rate)
         except KeyboardInterrupt:
             print("[parallax] replay interrupted", flush=True)
-        # An enabled viewer remains available for inspecting and tuning the final image; OBF
-        # keeps following it (a retune rebuilds its weights and sweeps the frames held again).
+        # An enabled viewer remains available for inspecting and tuning the final image; direct
+        # ptychography keeps following it (a retune rebuilds its weights and sweeps the frames held
+        # again).
         if runtime.viewer is not None:
             print("[parallax] replay finished; viewer remains available until Ctrl-C", flush=True)
             try:

@@ -334,7 +334,7 @@ class ParallaxOp(hs.Operator):
         self.completed_scans = 0
         self.series = None
         self.received = 0
-        self.published_ns = None    # the previous batch's publish time (OBF's share of the gap)
+        self.published_ns = None    # the previous batch's publish time (the trackers' shares of it)
         self.last_batch = None      # when the last batch was folded in (monotonic s)
 
     def setup(self, spec):
@@ -504,13 +504,14 @@ class FrameAverageOp(hs.Operator):
                 self.release(int(batch.batch_id), self.consumer)
 
 
-#: service mode's clock for the parallax branch (OBF and autotune take their shares of a period)
+#: service mode's clock for the parallax branch (direct ptychography and autotune take their shares
+#: of a period)
 PARALLAX_TICK = timedelta(milliseconds=50)
 
 
 class ParallaxTickOp(hs.Operator):
-    """Service mode's clock for the parallax branch, so that queued tuning and OBF go on between
-    scans, when no batch arrives."""
+    """Service mode's clock for the parallax branch, so that queued tuning and direct ptychography
+    go on between scans, when no batch arrives."""
     out = hs.Output("tick", hs.pyobject)
 
     def setup(self, spec):
@@ -525,9 +526,10 @@ class ParallaxTickOp(hs.Operator):
 
 class TickedParallaxOp(ParallaxOp):
     """`ParallaxOp` that also runs on `ParallaxTickOp`'s ticks: then it applies queued tuning and,
-    once no batch has come for two ticks, advances autotune and OBF (`ParallaxRuntime.idle`) on
-    the same runtime stream, inside the callback; while batches come, they advance with them. Batches are
-    handled as `ParallaxOp` handles them; release and completion follow batches only."""
+    once no batch has come for two ticks, advances autotune and direct ptychography
+    (`ParallaxRuntime.idle`) on the same runtime stream, inside the callback; while batches come,
+    they advance with them. Batches are handled as `ParallaxOp` handles them; release and completion
+    follow batches only."""
     tick = hs.Input("tick", hs.pyobject)
 
     def setup(self, spec):

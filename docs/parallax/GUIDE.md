@@ -97,75 +97,83 @@ throughput and host batch timing refer to the **parallax branch**. Host submissi
 GPU kernel duration nor whole-graph completed throughput. CPU/GPU/network resources
 are process/host observations. BF/ADF images are outside this viewer's scope.
 
-## Optimum bright field (OBF)
+## Direct ptychography
 
-With `accumulate: latest`, OBF direct ptychography of the frames the store holds is a live channel
-next to parallax, on the parallax output grid. The viewer's channel list holds parallax,
-phase-flipped parallax (the default) and OBF. OBF is reconstructed only while it is shown, so
-choosing it starts the reconstruction and choosing another channel stops it. These settings sit
-under `parallax`:
+With `accumulate: latest`, direct ptychography of the frames the store holds is a live channel next
+to parallax, on the parallax output grid. It uses the optimum bright-field (OBF) weighting, and
+earlier releases called it OBF: the old setting and flag names (`compute_obf`,
+`precompute_obf_weights`, `obf_share`) still load, with a message. The viewer's channel list holds
+parallax, phase-flipped parallax (the default) and direct ptychography, which is reconstructed only
+while it is shown, so choosing it starts the reconstruction and choosing another channel stops it.
+These settings sit under `parallax`:
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `compute_obf` | `false` | Reconstruct OBF from the start, as choosing it in the viewer does. It adds the channel `obf` and saves `parallax_obf.npy`. |
-| `precompute_obf_weights` | `false` | Build OBF's weights (its Gram) from the start and again after every retune, so that choosing OBF needs only a sweep of the frames held. The viewer's "OBF weights" checkbox does the same. |
-| `obf_share` | `0.4` | The share of the parallax branch's time OBF may take, on its stream. |
+| `compute_direct_ptycho` | `false` | Reconstruct direct ptychography from the start, as choosing it in the viewer does. It adds the channel `direct_ptycho` and saves `parallax_direct_ptycho.npy`. |
+| `precompute_direct_ptycho_weights` | `false` | Build direct ptychography's weights (its Gram) from the start and again after every retune, so that choosing direct ptychography needs only a sweep of the frames held. The viewer's "direct ptychography weights" checkbox does the same. |
+| `direct_ptycho_share` | `0.4` | The share of the parallax branch's time direct ptychography may take, on its stream. |
 
-Both OBF switches require `accumulate: latest`, since the other modes keep no frames to read.
+Both direct ptychography switches require `accumulate: latest`, since the other modes keep no frames
+to read.
 
-OBF costs much more per frame than parallax, so it never runs inside the parallax accumulation.
-After each batch the sink sets aside `obf_share` of the interval between batches (within 0.5 to
-50 ms) for OBF, so OBF's part of the branch follows the frame rate. It saves these shares up into
-steps of 8 ms, so that a step's own cost of gathering positions and launching the deposit stays a
-small part of it. In the live graph the interval is the one between the batches' publish times,
-which the source sets. A batch that waited in the queue longer than that interval means the branch
-is behind, and it adds nothing to OBF's share, nor does the batch that publishes a snapshot. OBF
-also yields when the branch is busy for any other reason, such as the viewer's server threads. The
-sink compares the branch's time per batch with the interval over half a second, halves OBF's share
-when it exceeds 80%, down to none, and lets it grow back below 60%. A stalled branch fills the
-receiver's publication window, and then the source's buffers, within tens of milliseconds, so the
-branch has to keep up batch by batch and not only on average. The offline replay has no publish
-times and uses the time since the previous batch, so there OBF slows the replay by about its share.
-The step runs inside the parallax operator's callback, on its runtime stream, and the tracker
-(`live4d.parallax.obf`) keeps no thread and no stream of its own. Each step's device work is
-bracketed by CUDA events. The next step does nothing until they have completed, and sizes its work
-from the longer of its device time and its host time, so at most one step is queued behind the
+Direct ptychography costs much more per frame than parallax, so it never runs inside the parallax
+accumulation. After each batch the sink sets aside `direct_ptycho_share` of the interval between
+batches (within 0.5 to 50 ms) for it, so its part of the branch follows the frame rate. It saves
+these shares up into steps of 8 ms, so that a step's own cost of gathering positions and launching
+the deposit stays a small part of it. In the live graph the interval is the one between the batches'
+publish times, which the source sets. A batch that waited in the queue longer than that interval
+means the branch is behind, and it adds nothing to direct ptychography's share, nor does the batch
+that publishes a snapshot. Direct ptychography also yields when the branch is busy for any other
+reason, such as the viewer's server threads. The sink compares the branch's time per batch with the
+interval over half a second, halves direct ptychography's share when it exceeds 80%, down to none,
+and lets it grow back below 60%. A stalled branch fills the receiver's publication window, and then
+the source's buffers, within tens of milliseconds, so the branch has to keep up batch by batch and
+not only on average. The offline replay has no publish times and uses the time since the previous
+batch, so there direct ptychography slows the replay by about its share. The step runs inside the
+parallax operator's callback, on its runtime stream, and the tracker
+(`live4d.parallax.direct_ptycho`) keeps no thread and no stream of its own. Each step's device work
+is bracketed by CUDA events. The next step does nothing until they have completed, and sizes its
+work from the longer of its device time and its host time, so at most one step is queued behind the
 parallax work. Its weights take seconds per geometry and are built in the same steps, in pieces of
-about 10 ms of host or device work (`ObfSetup.build_steps`). The first build in a run also creates
-cuFFT plans, which stalls the branch once for up to about 0.8 s. A deposit pads its batches to
-powers of two, so that its FFTs see a few sizes, since a cuFFT plan for a new size takes tens of
+about 10 ms of host or device work (`DirectPtychoSetup.build_steps`). The first build in a run also
+creates cuFFT plans, which stalls the branch once for up to about 0.8 s. A deposit pads its batches
+to powers of two, so that its FFTs see a few sizes, since a cuFFT plan for a new size takes tens of
 milliseconds to make. The last three setups are cached, so a retune back to an earlier geometry
-finds its weights again. OBF keeps up with the frames when its deposit rate times its share exceeds
-the frame rate, and a larger share leaves the parallax branch less headroom.
+finds its weights again. Direct ptychography keeps up with the frames when its deposit rate times
+its share exceeds the frame rate, and a larger share leaves the parallax branch less headroom.
 
 In service mode the parallax branch also runs on a 20 Hz clock (`ParallaxTickOp`) between
-batches. Each tick applies queued tuning, and once no batch has come for two ticks it gives OBF
-`obf_share` of the period, so C10, C12 and the rotation can be tuned between scans and after the
-last one, and OBF follows the retune. A finite
-run finishes OBF at END, before it saves, so `parallax_obf.npy` is then the image of every frame
-held with exact bright-field means. In service mode the next START may follow at once, so END
-saves OBF's latest image as it is, and the run's end saves it again if the ticks refined it.
+batches. Each tick applies queued tuning, and once no batch has come for two ticks it gives direct
+ptychography `direct_ptycho_share` of the period, so C10, C12 and the rotation can be tuned between
+scans and after the last one, and direct ptychography follows the retune. A finite
+run finishes direct ptychography at END, before it saves, so `parallax_direct_ptycho.npy` is then
+the image of every frame held with exact bright-field means. In service mode the next START may
+follow at once, so END saves direct ptychography's latest image as it is, and the run's end saves it
+again if the ticks refined it.
 
-Choosing OBF shows an image at once and lets OBF wipe in, as a scan would. The channel starts as the
-phase-flipped parallax image of the same frames, scaled to OBF's contrast, and OBF replaces it row
-by row from the scan line outwards. New frames are deposited as they arrive, and the frames held
-are swept back from the scan line, newest first, with the budget left. A covered position the scan
-writes again is updated by its new values minus those deposited before, so OBF keeps its own copy
-of the store, as much device memory again as the store. When OBF is slower than the frames it lags
-and deposits each position once, at its newest frame. A dot next to the checkbox shows the
-weights' state and a dot next to the channel list shows OBF's, with the details on hover. The
-snapshot metadata carries `obf_state`, `obf_weights_state`, `obf_coverage`, `obf_age_s`,
-`obf_rate_khz`, `obf_sweep_s` and, while OBF yields to a busy branch, `obf_share_scale`.
+Choosing the channel shows an image at once and lets direct ptychography wipe in, as a scan would.
+It starts as the phase-flipped parallax image of the same frames, scaled to direct ptychography's
+contrast, which the reconstruction replaces row by row from the scan line outwards. New frames are
+deposited as they arrive, and the frames held are swept back from the scan line, newest first, with
+the budget left. A covered position the scan writes again is updated by its new values minus those
+deposited before, so the tracker keeps its own copy of the store, as much device memory again as the
+store. When direct ptychography is slower than the frames it lags and deposits each position once,
+at its newest frame. A dot next to the checkbox shows the weights' state and a dot next to the
+channel list shows direct ptychography's, with the details on hover. The snapshot metadata carries
+`direct_ptycho_state`, `direct_ptycho_weights_state`, `direct_ptycho_coverage`,
+`direct_ptycho_age_s`, `direct_ptycho_rate_khz`, `direct_ptycho_sweep_s` and, while direct
+ptychography yields to a busy branch, `direct_ptycho_share_scale`.
 
 The method is the correlation route of quantem's `DirectPtychographyMontage`, ported to torch in
-`live4d/algorithms/obf/core.py`. The probe is built on the parallax geometry (the rotation, the
-column flip, the disk centre, C10 and C12), so OBF and parallax agree in orientation by
-construction. Each bright-field pixel is normalized as quantem does, V = I/m − 1, with m its mean
-over the frames held when the wipe starts. The patches hold only the band the output grid can
-show, which on the binned Gd₂O₃ recording at ×2 makes a frame 3.8 times cheaper and changes the
-image by 0.3%. The port matches quantem's correlation route to 2e-6 relative on identical inputs,
-and quantem's own OBF of the 2026-10-20 Gd₂O₃ recordings to a correlation of 0.999 away from the
-scan edges (EM_Realtime_Processing, `sessions/2026-10-20_Gd2O3/analysis/obf_vs_quantem.py`).
+`live4d/algorithms/direct_ptycho/core.py`. The probe is built on the parallax geometry (the
+rotation, the column flip, the disk centre, C10 and C12), so direct ptychography and parallax agree
+in orientation by construction. Each bright-field pixel is normalized as quantem does, V = I/m − 1,
+with m its mean over the frames held when the wipe starts. The patches hold only the band the output
+grid can show, which on the binned Gd₂O₃ recording at ×2 makes a frame 3.8 times cheaper and changes
+the image by 0.3%. The port matches quantem's correlation route to 2e-6 relative on identical
+inputs, and quantem's own direct ptychography of the 2026-10-20 Gd₂O₃ recordings to a correlation of
+0.999 away from the scan edges (EM_Realtime_Processing,
+`sessions/2026-10-20_Gd2O3/analysis/obf_vs_quantem.py`).
 
 Per frame, the correlation route correlates the frame with the probe for every sub-lattice of the
 patch grid and keeps only the lags the patch holds. The FFT route that quantem and `obf-live` use
@@ -177,9 +185,9 @@ combine the partial inverse transform with the probe operands, and the second co
 partial inverse transform along the other axis. The result equals the FFT route to 2e-14 in
 float64 and 1e-6 in float32. The lattice placement, used for X-ray data, keeps the FFT route.
 
-`python -m live4d.parallax.scripts.bench_obf` times the setup, the deposit rate, where a batch's
-time goes and one readout. On an A40, for a 256² scan, the weights build in a single call and
-the deposits run back to back:
+`python -m live4d.parallax.scripts.bench_direct_ptycho` times the setup, the deposit rate, where a
+batch's time goes and one readout. On an A40, for a 256² scan, the weights build in a single call
+and the deposits run back to back:
 
 | Detector | Upsampling | Weights | Deposit | Sweep of the scan | Readout | `obf-live` deposit |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -188,28 +196,28 @@ the deposits run back to back:
 | binned 96² | ×4 | 1.5 s | 149 kHz (6.7 µs/frame) | 0.4 s | 5.2 ms | 68 kHz |
 | unbinned 192² | ×4 | 4.0 s | 32 kHz (31 µs/frame) | 2.0 s | 5.0 ms | 20 kHz |
 
-With the default share of 0.4, OBF at ×2 therefore keeps up with the detector's 120 kHz binned
-and its 20 to 24 kHz unbinned. At ×4 it falls behind during a scan and covers the frames held
-after it. While frames stream, its weights take their build time divided by the share, about 2 s
-binned at ×2 (four passes of a 256² scan at 120 kHz), before OBF covers any frame. A finite run's
-finish covers the frames held, and `precompute_obf_weights` builds the weights before OBF is
-chosen, for example while focusing with parallax.
+With the default share of 0.4, direct ptychography at ×2 therefore keeps up with the detector's 120
+kHz binned and its 20 to 24 kHz unbinned. At ×4 it falls behind during a scan and covers the frames
+held after it. While frames stream, its weights take their build time divided by the share, about 2
+s binned at ×2 (four passes of a 256² scan at 120 kHz), before direct ptychography covers any frame.
+A finite run's finish covers the frames held, and `precompute_direct_ptycho_weights` builds the
+weights before direct ptychography is chosen, for example while focusing with parallax.
 
 Live on two A40 hosts, daqsim streamed the binned Gd₂O₃ recording over ZMQ with the viewer open,
-its weights switched on and OBF chosen during the scan. At 50 kHz, at ×2 and at ×4, no frame was
-dropped, the parallax branch kept the source's rate, and OBF covered the frames held within about
-8 s of being chosen. Above 50 kHz one daqsim stream connection is the limit, at about 57 thousand
-of these frames a second. A sender of our own on one socket, without daqsim, ran the recording at
-100 kHz at ×2 and ×4 and at 120 kHz at ×4, with OBF on and the viewer's server publishing. Every
-frame arrived at the sender's rate and OBF was live from the third pass, at 120 kHz with its share
-scaled to 0.625.
+its weights switched on and direct ptychography chosen during the scan. At 50 kHz, at ×2 and at ×4,
+no frame was dropped, the parallax branch kept the source's rate, and direct ptychography covered
+the frames held within about 8 s of being chosen. Above 50 kHz one daqsim stream connection is the
+limit, at about 57 thousand of these frames a second. A sender of our own on one socket, without
+daqsim, ran the recording at 100 kHz at ×2 and ×4 and at 120 kHz at ×4, with direct ptychography on
+and the viewer's server publishing. Every frame arrived at the sender's rate and direct ptychography
+was live from the third pass, at 120 kHz with its share scaled to 0.625.
 
-OBF looks grainier and flatter than phase-flipped parallax, though it shows the lattice at least
-as well. It whitens the noise up to the band and transfers little at low frequencies, and a
-low-pass of about 1.5 Å in the viewer suits it. Within a probe's width of the scan edges OBF
-differs from parallax, since its canvas does not wrap. It uses parallax's bright-field pixels, so
-the soft edge of the aperture beyond the semiangle is left out. Like parallax it models C10 and
-C12 only, with an analytic probe and no partial coherence.
+Direct ptychography looks grainier and flatter than phase-flipped parallax, though it shows the
+lattice at least as well. It whitens the noise up to the band and transfers little at low
+frequencies, and a low-pass of about 1.5 Å in the viewer suits it. Within a probe's width of the
+scan edges direct ptychography differs from parallax, since its canvas does not wrap. It uses
+parallax's bright-field pixels, so the soft edge of the aperture beyond the semiangle is left out.
+Like parallax it models C10 and C12 only, with an analytic probe and no partial coherence.
 
 ## Live aberration fitting (autotune)
 
@@ -231,7 +239,7 @@ reconstruction uses.
 | `autotune_params` | `[c10, c12, rotation]` | What `follow` may apply (`c12` is C12 with φ12). |
 | `autotune_every` | `2.0` | Seconds between the starts of two fits. |
 | `autotune_rows` | `0` | `0`: fit the whole field. N: fit the N most recently written rows of one pass. It follows the microscope faster, but sees only that part of the field. |
-| `autotune_share` | `0.25` | The share of the parallax branch's time the fit may take, as `obf_share`. |
+| `autotune_share` | `0.25` | The share of the parallax branch's time the fit may take, as `direct_ptycho_share`. |
 
 **Follow thresholds.** A fit is applied when it moves past one of these, from the geometry in
 use:
@@ -253,21 +261,21 @@ changed. A geometry change by hand (a slider) turns `follow` back into `measure`
 the offline calibration, and at least 32 groups remain. Regions larger than 256² positions are
 binned.
 
-Like OBF's tracker, autotune has no thread. The sink steps it after the batches, in units of a
-few ms (a chunk of positions, one shift iteration, the fit), with its own share and credit and
-the same load scaling. At most one of autotune and OBF steps per batch, autotune first. The
-service-mode tick steps both between scans. A fit of the whole binned 256² Gd₂O₃ field takes
-about 33 ms of work on an A40. Each application in `follow` re-renders the frames held and
-restarts OBF's coverage.
+Like direct ptychography's tracker, autotune has no thread. The sink steps it after the batches, in
+units of a few ms (a chunk of positions, one shift iteration, the fit), with its own share and
+credit and the same load scaling. At most one of autotune and direct ptychography steps per batch,
+autotune first. The service-mode tick steps both between scans. A fit of the whole binned 256² Gd₂O₃
+field takes about 33 ms of work on an A40. Each application in `follow` re-renders the frames held
+and restarts direct ptychography's coverage.
 
 ## Shadow-montage conventions
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `phase_flip_polarity` | `phase` | `phase`: sign(sin χ), phase contrast positive. `bright_field`: its negative, scatterers dark as in the raw bright field and the shadow montage, for either sign of the defocus. OBF is shown with the same sign. |
+| `phase_flip_polarity` | `phase` | `phase`: sign(sin χ), phase contrast positive. `bright_field`: its negative, scatterers dark as in the raw bright field and the shadow montage, for either sign of the defocus. Direct ptychography is shown with the same sign. |
 | `phase_flip_keep_amplitude` | `null` | Where the flip's first lobe would invert the raw contrast (underfocus for `phase`, overfocus for `bright_field`), multiply it by −cos(πq²/2q_c²) up to q² = 2q_c². The amplitude-dominated low frequencies then keep their sign. `auto`: q_c = 1/√(4λ\|C10\|), where χ = π/4; or q_c in 1/Å. |
 | `sync` | `null` | The montage's synchronization Ns: `upsampling` = Ns should be around 4-8 and \|C10\| = `scan_sampling` / (Ns·`angular_sampling`·10⁻³), so a detector pixel's shift is one output pixel. The sign comes from `defocus`, and the values are set once at the first series; the sliders move C10 freely after. |
-| `render_bin` | `1` | Average the live channels and saved images (OBF included) over B×B output pixels, after the filters to improve contrast and fit the display resolution. The metadata's `sampling_A` and `complete_rows` follow. B must divide the output grid. |
+| `render_bin` | `1` | Average the live channels and saved images (direct ptychography included) over B×B output pixels, after the filters to improve contrast and fit the display resolution. The metadata's `sampling_A` and `complete_rows` follow. B must divide the output grid. |
 
 With `sync`, `normalize: true` and `dc_correct: false`, the image is the shadow montage's
 count-averaged tiling (`tests/parallax/test_shadow_montage.py` holds a port of its code as the
@@ -323,9 +331,9 @@ parallax:
   c12: 17
   phi12: -7.1
   upsampling: 2
-  accumulate: latest       # needed for OBF
-  precompute_obf_weights: true   # OBF's weights ready before it is chosen
-  compute_obf: false       # true: reconstruct OBF from the start, without the viewer
+  accumulate: latest       # needed for direct ptychography
+  precompute_direct_ptycho_weights: true   # direct ptychography's weights ready before it is chosen
+  compute_direct_ptycho: false       # true: reconstruct it from the start, without the viewer
   viewer_port: 8050
   out_dir: /data
 ```

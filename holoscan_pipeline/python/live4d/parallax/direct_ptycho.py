@@ -1,17 +1,18 @@
-"""`ObfTracker`: OBF as a live channel of the parallax accumulator, advanced a step at a time.
+"""`DirectPtychoTracker`: direct ptychography as a live channel of the parallax accumulator,
+advanced a step at a time.
 
-OBF costs about a hundred times more per frame than parallax (`scripts/bench_obf.py`), so it runs
-only while it is shown, and never in `process()`. Its owner advances it with `step(budget_s)`:
-the sink after each batch (`BatchSink.feed`), and between batches the live branch's tick and the
-offline replay's idle loop (`ParallaxRuntime.idle`). A step does a bounded amount of device work on
-the caller's current stream, so in the live graph all of it runs inside the parallax operator's
-callbacks, on its runtime stream, and nothing runs beside them. Its weights (the Gram) depend on
-the geometry and not on the data; they are built a unit at a time (`ObfSetup.build_steps`), and
-can be kept built for the current geometry while OBF is off (`precompute`), so that showing OBF
-needs no more than the frames' own work.
+Direct ptychography costs about a hundred times more per frame than parallax
+(`scripts/bench_direct_ptycho.py`), so it runs only while it is shown, and never in `process()`. Its
+owner advances it with `step(budget_s)`: the sink after each batch (`BatchSink.feed`), and between
+batches the live branch's tick and the offline replay's idle loop (`ParallaxRuntime.idle`). A step
+does a bounded amount of device work on the caller's current stream, so in the live graph all of it
+runs inside the parallax operator's callbacks, on its runtime stream, and nothing runs beside them.
+Its weights (the Gram) depend on the geometry and not on the data; they are built a unit at a time
+(`DirectPtychoSetup.build_steps`), and can be kept built for the current geometry while the
+reconstruction is off (`precompute`), so that showing it needs no more than the frames' own work.
 
-When OBF is switched on, or after a retune, its numerator starts empty and covers the scan from the
-scan line outwards:
+When direct ptychography is switched on, or after a retune, its numerator starts empty and covers
+the scan from the scan line outwards:
 
 - forward with the scan: each new frame is deposited as it arrives (the accumulator hands the
   batch's ids to `mark`, on the host);
@@ -21,16 +22,16 @@ scan line outwards:
   (kept in a shadow of the store), so the numerator is always exactly the sum over the frames it
   covers, whatever order they came in.
 
-Until every position held is covered the channel is a composite (`compose`): OBF on the output rows
-it covers, and elsewhere the phase-flipped parallax image of the same frames, scaled to OBF's
-contrast. So choosing OBF shows an image at once, and OBF wipes in from the scan line. Slower than
-the frames, OBF lags: positions replaced again before it reaches them are deposited once, at
-their newest frame, and the ingest never waits beyond the budget.
+Until every position held is covered the channel is a composite (`compose`): direct ptychography on
+the output rows it covers, and elsewhere the phase-flipped parallax image of the same frames, scaled
+to its contrast. So choosing the channel shows an image at once, and direct ptychography wipes in
+from the scan line. Slower than the frames, it lags: positions replaced again before it reaches them
+are deposited once, at their newest frame, and the ingest never waits beyond the budget.
 
 - The budget is device time. On CUDA each step is bracketed by timing events: the next step does
   nothing until they have completed (at most one step's work is queued), and sizes its work from
   the time the last one took (`_Pace`). On the CPU, for development, a step is timed on the
-  host. OBF does not run on Apple's `mps`.
+  host. Direct ptychography does not run on Apple's `mps`.
 - The normalization V = I/m − 1 needs each bright-field pixel's mean m. It is taken over the frames
   held when the coverage starts and frozen. A new m restarts the coverage: while fewer than
   `MIN_MEAN_POSITIONS` are held, each time they double, and when m drifts by more than
@@ -49,31 +50,37 @@ from collections import OrderedDict
 import numpy as np
 import torch
 
-from live4d.algorithms.obf.core import ObfSetup, _raw_float, geometry_key, normalize
+from live4d.algorithms.direct_ptycho.core import (
+    DirectPtychoSetup,
+    _raw_float,
+    geometry_key,
+    normalize,
+)
 from live4d.algorithms.parallax.readout import fourier_filters
 
-__all__ = ["ObfTracker"]
+__all__ = ["DirectPtychoTracker"]
 
-_SETUPS: "OrderedDict[tuple, ObfSetup]" = OrderedDict()
+_SETUPS: "OrderedDict[tuple, DirectPtychoSetup]" = OrderedDict()
 SETUP_CACHE_SIZE = 3            # setups kept (each holds a Gram and the operands, ~0.2 GB binned)
 #: positions the frozen bright-field means are taken over at least (while fewer are held, they are
 #: renewed each time the positions held double). Means from the first 8 rows of the binned Gd2O3
-#: scan, 1.6% rms off the scan's, change its OBF image by 1.1% (correlation 0.99995)
+#: scan, 1.6% rms off the scan's, change its direct ptychography image by 1.1% (correlation 0.99995)
 MIN_MEAN_POSITIONS = 2048
-#: scan rows beyond the probe's radius that an output row still waits for before it shows OBF
+#: scan rows beyond the probe's radius that an output row still waits for before it shows direct
+#: ptychography
 _REACH_MARGIN = 2
-#: seconds a failed step waits before OBF tries again
+#: seconds a failed step waits before direct ptychography tries again
 _RETRY_S = 5.0
 
 
-def _cache_get(key) -> ObfSetup | None:
+def _cache_get(key) -> DirectPtychoSetup | None:
     if key in _SETUPS:
         _SETUPS.move_to_end(key)
         return _SETUPS[key]
     return None
 
 
-def _cache_put(key, setup: ObfSetup) -> None:
+def _cache_put(key, setup: DirectPtychoSetup) -> None:
     """Keep the last `SETUP_CACHE_SIZE` setups, so a retune and back finds the Gram again."""
     _SETUPS[key] = setup
     while len(_SETUPS) > SETUP_CACHE_SIZE:
@@ -116,20 +123,22 @@ class _Pace:
         return max(self.floor, int(self.allow))
 
 
-class ObfTracker:
-    """Follow a `latest` `ParallaxAccumulator` with OBF. Attaches itself (`acc.obf`); its owner
-    calls `step` and, at the end of a finite acquisition, `finalize`. `enabled`: reconstruct OBF
-    (the channel); `precompute`: keep the setup, the Gram above all, built for the current
-    geometry also while OBF is off. `builder(geometry, device=, dtype=, fft_sizes=)` returns a
-    generator like `ObfSetup.build_steps`."""
+class DirectPtychoTracker:
+    """Follow a `latest` `ParallaxAccumulator` with direct ptychography. Attaches itself
+    (`acc.direct_ptycho`); its owner calls `step` and, at the end of a finite acquisition,
+    `finalize`. `enabled`: reconstruct direct ptychography (the channel); `precompute`: keep the
+    setup, the Gram above all, built for the current geometry also while direct ptychography is off.
+    `builder(geometry, device=, dtype=, fft_sizes=)` returns a generator like
+    `DirectPtychoSetup.build_steps`."""
 
     def __init__(self, acc, *, enabled: bool = True, precompute: bool = False,
                  live_every: float = 0.2, renorm_every: float = 10.0, renorm_drift: float = 0.02,
                  fft_sizes: bool = False, builder=None):
         if acc.accumulate != "latest":
-            raise ValueError("OBF follows the frames of accumulate: latest")
+            raise ValueError("direct ptychography follows the frames of accumulate: latest")
         if acc.device.type == "mps":
-            raise ValueError("OBF runs on cuda, or on the cpu for development, not on mps")
+            raise ValueError("direct ptychography runs on cuda, or on the cpu for development, "
+                             "not on mps")
         self.acc = acc
         self.device = acc.device
         self.n = int(acc.n_positions)
@@ -138,7 +147,7 @@ class ObfTracker:
         self.renorm_every = float(renorm_every)      # s between checks of the bright-field means
         self.renorm_drift = float(renorm_drift)      # their rms relative change that renews them
         self.fft_sizes = bool(fft_sizes)
-        self._builder = builder or ObfSetup.build_steps
+        self._builder = builder or DirectPtychoSetup.build_steps
         self._closed = False
         self._enabled = bool(enabled)
         self.precompute = bool(precompute)
@@ -150,7 +159,7 @@ class ObfTracker:
         self.image_np: np.ndarray | None = None
         self.done_np: np.ndarray | None = None
         self._image_time = 0.0
-        self._scale = None                           # the stand-in's scale to OBF's contrast
+        self._scale = None                           # the stand-in's scale to this image's contrast
         self._last_publish = 0.0
         self.sweep_s = None                          # the last re-sweep (finalize), s
         self.coverage = 0.0                          # the share of the positions held covered
@@ -165,7 +174,7 @@ class ObfTracker:
         self._building = None
         self._building_key = None
         self._build_t0 = 0.0
-        self._setup: ObfSetup | None = None
+        self._setup: DirectPtychoSetup | None = None
         self._buffer = None
         self._shadow = None                          # (positions, M) raw values deposited
         self._seen = np.zeros(self.n, dtype=bool)    # positions covered
@@ -183,8 +192,8 @@ class ObfTracker:
         self._deposits = _Pace(1)                    # positions per step (floor: one sub-batch)
         self._builds = _Pace(1)                      # build units per step
         self._events = None                          # (start, end, positions, build units, budget, host s)
-        self.share_scale = 1.0                       # the sink's: OBF's share scaled down while busy
-        acc.obf = self
+        self.share_scale = 1.0                       # the sink's: this share scaled down while busy
+        acc.direct_ptycho = self
 
     # ── host-only requests (the live control's, applied in a callback) ──
 
@@ -204,17 +213,19 @@ class ObfTracker:
         self._geometry = geometry
 
     def set_enabled(self, on: bool) -> str:
-        """Switch OBF on or off. Off frees the shadow and the image at the next step."""
+        """Switch direct ptychography on or off. Off frees the shadow and the image at the next
+        step."""
         on = bool(on)
         if on == self._enabled:
-            return f"OBF already {'on' if on else 'off'}"
+            return f"direct ptychography already {'on' if on else 'off'}"
         self._enabled = on
         self._dirty[:] = False
         self._buffer = None
-        return "OBF on" if on else "OBF off"
+        return "direct ptychography on" if on else "direct ptychography off"
 
     def set_precompute(self, on: bool) -> None:
-        """Keep the setup built for the current geometry while OBF is off, or not."""
+        """Keep the setup built for the current geometry while direct ptychography is off, or
+        not."""
         self.precompute = bool(on)
 
     @property
@@ -232,26 +243,29 @@ class ObfTracker:
         return "off"
 
     def image(self) -> np.ndarray | None:
-        """The latest OBF image (host float32, the parallax grid; zero where not yet covered)."""
+        """The latest direct ptychography image (host float32, the parallax grid; zero where not yet
+        covered)."""
         return self.image_np if self._enabled else None
 
     def meta(self) -> dict:
-        meta = {"obf_state": self.state, "obf_weights_state": self.weights_state(),
-                "obf_coverage": round(self.coverage, 4)}
+        meta = {"direct_ptycho_state": self.state,
+                "direct_ptycho_weights_state": self.weights_state(),
+                "direct_ptycho_coverage": round(self.coverage, 4)}
         if self.image_np is not None:
-            meta["obf_age_s"] = round(time.monotonic() - self._image_time, 3)
+            meta["direct_ptycho_age_s"] = round(time.monotonic() - self._image_time, 3)
         if self._deposits.per_s is not None:
-            meta["obf_rate_khz"] = round(self._deposits.per_s / 1e3, 2)
+            meta["direct_ptycho_rate_khz"] = round(self._deposits.per_s / 1e3, 2)
         if self.sweep_s is not None:
-            meta["obf_sweep_s"] = round(self.sweep_s, 3)
+            meta["direct_ptycho_sweep_s"] = round(self.sweep_s, 3)
         if self.share_scale < 1:
-            meta["obf_share_scale"] = round(self.share_scale, 3)
+            meta["direct_ptycho_share_scale"] = round(self.share_scale, 3)
         return meta
 
     def compose(self, standin: np.ndarray) -> tuple[np.ndarray, list[int] | None]:
-        """The channel to show: OBF on the output rows it covers, `standin` (the phase-flipped
-        parallax image of the same frames) elsewhere, scaled to OBF's contrast over the rows both
-        cover; and [r0, r1), the longest run of OBF rows, while it is partial (None when all OBF).
+        """The channel to show: direct ptychography on the output rows it covers, `standin` (the
+        phase-flipped parallax image of the same frames) elsewhere, scaled to its contrast over the
+        rows both cover; and [r0, r1), the longest run of direct ptychography rows, while it is
+        partial (None when it covers every row).
         """
         image, done = self.image_np, self.done_np
         standin = np.asarray(standin, dtype=np.float32)
@@ -261,7 +275,7 @@ class ObfTracker:
             return (self._scale * (standin - standin.mean())).astype(np.float32), None
         if done is None:
             return image, None
-        if done.sum() >= 4:                  # match the stand-in to OBF where both are there
+        if done.sum() >= 4:                  # match the stand-in where both are there
             spread = float(standin[done].std())
             if spread > 0:
                 self._scale = float(image[done].std()) / spread
@@ -280,8 +294,9 @@ class ObfTracker:
     # ── the owner's: a step, and the end of an acquisition ──
 
     def step(self, budget_s: float) -> bool:
-        """Advance OBF by about `budget_s` of device work on the current stream; True when a new
-        image was published. Does nothing while the last step's work is still running (CUDA)."""
+        """Advance direct ptychography by about `budget_s` of device work on the current stream;
+        True when a new image was published. Does nothing while the last step's work is still
+        running (CUDA)."""
         if self._closed or time.monotonic() < self._retry_at or not self._previous_done():
             return False
         start = self._event()
@@ -292,7 +307,7 @@ class ObfTracker:
             positions, units, published = self._advance(budget_s, t0 + budget_s)
         except Exception as exc:   # report, keep the pipeline running, retry after a pause
             self.state, self.note = "error", f"{type(exc).__name__}: {exc}"
-            print(f"[obf] error, OBF paused: {self.note}", flush=True)
+            print(f"[direct_ptycho] error, direct ptychography paused: {self.note}", flush=True)
             traceback.print_exc()
             self._building, self._buffer = None, None
             self._retry_at = time.monotonic() + _RETRY_S
@@ -306,8 +321,8 @@ class ObfTracker:
     def finalize(self, timeout_s: float = 120.0) -> np.ndarray | None:
         """The image of every frame held, with exact bright-field means (the image
         `reconstruct_once` gives for the store), computed now in the caller: the end of a finite
-        acquisition. None if OBF is off or nothing is held; the latest image if `timeout_s`
-        passes first."""
+        acquisition. None if direct ptychography is off or nothing is held; the latest image if
+        `timeout_s` passes first."""
         if not self._enabled or self._closed:
             return None
         deadline = time.perf_counter() + timeout_s
@@ -315,7 +330,7 @@ class ObfTracker:
         while setup is None and time.perf_counter() < deadline:
             setup = self._ensure_setup(deadline, unlimited=True)
         if setup is None:
-            print(f"[obf] the weights are not built after {timeout_s:.0f} s", flush=True)
+            print(f"[direct_ptycho] the weights are not built after {timeout_s:.0f} s", flush=True)
             return self.image_np
         if self._buffer is None and not self._restart(setup):
             return None
@@ -325,7 +340,7 @@ class ObfTracker:
                 break
             self._fold(setup, *work)
         if (self._held & ~self._seen).any():
-            print(f"[obf] the final image is not ready after {timeout_s:.0f} s "
+            print(f"[direct_ptycho] the final image is not ready after {timeout_s:.0f} s "
                   f"({100 * self.coverage:.0f}% covered); saving the last one", flush=True)
             return self.image_np
         if not self._exact:
@@ -422,8 +437,9 @@ class ObfTracker:
             self._building = None
             setup.build_s = time.perf_counter() - self._build_t0
             _cache_put(cache_key, setup)
-            print(f"[obf] weights for C10 = {geometry.aberration_coefs.get('C10', 0.0):.1f} Å "
-                  f"built in {setup.build_s:.1f} s ({setup.placement}, canvas "
+            print(f"[direct_ptycho] weights for "
+                  f"C10 = {geometry.aberration_coefs.get('C10', 0.0):.1f} Å built in "
+                  f"{setup.build_s:.1f} s ({setup.placement}, canvas "
                   f"{setup.inner_shape[0]}x{setup.inner_shape[1]})", flush=True)
         self._setup, self._buffer = setup, None
         self._ensure_base(geometry)
@@ -458,7 +474,7 @@ class ObfTracker:
 
     # ── coverage ──
 
-    def _restart(self, setup: ObfSetup) -> bool:
+    def _restart(self, setup: DirectPtychoSetup) -> bool:
         """An empty numerator, the means of the frames held, and the coverage starting at the
         scan line. False while nothing is held."""
         acc = self.acc
@@ -484,7 +500,7 @@ class ObfTracker:
         self.state = "filling"
         return True
 
-    def _store_mean(self, held: np.ndarray, kind: str, setup: ObfSetup) -> torch.Tensor:
+    def _store_mean(self, held: np.ndarray, kind: str, setup: DirectPtychoSetup) -> torch.Tensor:
         """(M,) each bright-field pixel's mean over the positions `held` of the store."""
         total = None
         for pos in np.array_split(held, max(1, -(-held.size // max(setup._batch, 4096)))):
@@ -492,7 +508,7 @@ class ObfTracker:
             total = part if total is None else total + part
         return total / max(int(held.size), 1)
 
-    def _gather(self, setup: ObfSetup, limit: int):
+    def _gather(self, setup: DirectPtychoSetup, limit: int):
         """Up to `limit` positions to deposit: those to cover at the scan line (written since the
         coverage started, from `hi` on), covered positions written again, and the frames held
         behind the coverage (before `lo`, newest first); their store rows read and their marks
@@ -528,8 +544,8 @@ class ObfTracker:
             self._cursor = int((again[-1] + 1) % self.n)
         return fresh, again, index, rows
 
-    def _fold(self, setup: ObfSetup, fresh: np.ndarray, again: np.ndarray, index: torch.Tensor,
-              rows: torch.Tensor) -> int:
+    def _fold(self, setup: DirectPtychoSetup, fresh: np.ndarray, again: np.ndarray,
+              index: torch.Tensor, rows: torch.Tensor) -> int:
         """Deposit newly covered frames whole, and covered ones written again as new − old."""
         sfm, k = self.acc.subtract_frame_mean, fresh.size
         values = normalize(_raw_float(rows, self._kind), self._mean, sfm)
@@ -570,7 +586,8 @@ class ObfTracker:
         self._mean_time = time.monotonic()
         mean = self._shadow_mean()
         ratio = mean / torch.where(self._mean > 0, self._mean, torch.ones_like(self._mean))
-        # a common factor (the beam current) drops out of OBF for an even χ; the rest counts
+        # a common factor (the beam current) drops out of direct ptychography for an even χ; the
+        # rest counts
         drift = float((ratio / ratio.mean() - 1).square().mean().sqrt())
         return drift > self.renorm_drift
 
@@ -583,7 +600,7 @@ class ObfTracker:
             total = part if total is None else total + part
         return total / max(int(held.size), 1)
 
-    def _resweep(self, setup: ObfSetup) -> None:
+    def _resweep(self, setup: DirectPtychoSetup) -> None:
         """A fresh numerator from the shadow, with the exact means of the positions covered."""
         t0 = time.perf_counter()
         mean = self._shadow_mean()
@@ -599,10 +616,10 @@ class ObfTracker:
         self._buffer, self._exact, self._changed = buffer, True, True
         self.sweep_s = time.perf_counter() - t0
 
-    def _publish(self, setup: ObfSetup, force: bool = False) -> bool:
+    def _publish(self, setup: DirectPtychoSetup, force: bool = False) -> bool:
         """A new image, when the numerator changed since the last one, at most every
-        `live_every` s and so that the readouts take at most a fifth of OBF's time; or now
-        (`force`). True when published."""
+        `live_every` s and so that the readouts take at most a fifth of direct ptychography's time;
+        or now (`force`). True when published."""
         if self._buffer is None or not self._seen.any():
             return False
         interval = max(self.live_every, 4 * self._image_s)
