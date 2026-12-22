@@ -300,6 +300,36 @@ def test_the_region_of_the_most_recent_rows(sim96):
     acc.close()
 
 
+def test_higher_orders_start_from_the_geometry_in_use_without_valid_shifts():
+    """In focus the shifts tell nothing, as on most crystals: the shift fit is not valid, yet the
+    transfer fit runs, from scratch at the geometry in use, a unit at a time; it is right (within
+    3 of its errors and 0.3 rad at the aperture's edge) or not valid."""
+    from live4d.algorithms.direct_ptycho.aberrations import _edge_phase
+
+    p, g, frames = _sim(96, aberrations={"C10": 0.0})
+    acc = ParallaxAccumulator(_geometry(p, g), device="cpu", accumulate="latest", wrap_ids=True)
+    tracker = AutotuneTracker(acc, mode="measure", every_s=0.0, bootstrap=20, higher_orders=True)
+    acc.process(frames, np.arange(len(frames)))
+    durations = []
+
+    def step():
+        t0 = time.perf_counter()
+        with ACC_LOCK:
+            tracker.step(0.002)
+        durations.append(time.perf_counter() - t0)
+
+    assert _until(step, lambda: tracker.last is not None, timeout=300.0)
+    assert not tracker.last["valid"]                               # the shift fit
+    higher = tracker.last["higher"]
+    assert higher["solves"] > 10 and "no valid shift fit" not in " ".join(higher["reasons"])
+    assert max(durations) < 2.0                                    # a unit at a time (CPU)
+    if higher["valid"]:
+        edge = _edge_phase(float(p.semiangle), float(p.energy))
+        for t in ("c10", "c12a", "c12b", "c21a", "c21b", "c23a", "c23b"):    # all 0 here
+            assert abs(higher[t]) < max(3 * higher["error"][t], 0.3 / edge[t]), (t, higher[t])
+    acc.close()
+
+
 @pytest.mark.parametrize("frames_kind", ["zeros", "in_focus"])
 def test_blank_or_in_focus_fields_are_not_valid(tmp_path, frames_kind):
     """daqsim's test images (all zeros) hold no contrast, and an in-focus scan has no shifts to

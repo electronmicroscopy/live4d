@@ -1,5 +1,133 @@
 # Validation records
 
+## Higher-order aberrations: the transfer fit, 2026-12-22
+
+The fit of the direct ptychography transfer (`algorithms/direct_ptycho/aberrations.py`), which
+`tools/calibrate` runs after the shift fit: C10, C12, C21, C23, C30 and the rotation, with errors
+and a verdict of their own, and its check of the shift fit (`calibration.contradiction`). Live
+tuning is a later step: autotune's transfer fit is off, and no setting reaches it yet.
+
+**Setup:**
+- **Simulation:** abTEM 1.1.0 with CuPy 14.2 on jupiter's two A40s, under the home directory
+  (`~/live4d-hoa-abtem`). The fits ran this branch's live4d on CUDA.
+- **Multislice:**
+  - Lobato potentials, 1.95 Å slices.
+  - One snapshot of thermal displacements on SrTiO₃ (0.08 Å rms) and the 2D materials
+    (0.07 Å). The Au particles are static.
+  - The probe: 30 mrad, a soft aperture.
+  - The frames: 96 × 96 at 0.998 mrad/px, Poisson at the paper's dose (13,300 e per position)
+    and at a tenth of it.
+- **Specimens:**
+  - amorphous carbon;
+  - 3–5 nm Au particles on carbon;
+  - SrTiO₃ [001], 4–50 nm thick, on axis and tilted 5 mrad, most with 2 nm amorphised
+    layers on each side, as FIB leaves;
+  - 2D materials: an AB graphene bilayer, a 3.4° twisted bilayer, and 2H-MoS₂ of 4 and 8 layers.
+- **Aberrations:**
+  - Three sets: one used while developing the fit, two held back. Their ranges: C21 420–1100 Å,
+    C23 150–820 Å, C30 −5 to 12 µm.
+  - C10 from −600 Å to focus, compared at mid-thickness.
+- **Scans:**
+  - 128² positions at 1.98 Å over a 253 Å field that repeats;
+  - in focus, steps of 0.17–0.70 Å on smaller fields;
+  - 200 kV for every specimen, 80 kV for the 2D materials too.
+- **Wrong** means a valid fit with a term off by more than three of its stated errors and by more
+  than 0.08 rad at the aperture's edge (35 Å of C21 or C23 at 200 kV).
+
+### Correctness
+
+- **On macOS (CPU), `tests/parallax`:** 383 passed, 8 skipped, 1 failed. The failure is the
+  `/proc` test recorded before.
+  - `test_live_control.py::test_runner_viewer_tunes_a_replay_and_saves_it` timed out once, run
+    beside five other groups. It passes alone and with its own group.
+- **New tests:**
+  - every detector layout and both frame sizes, noiseless. Bounds at the aperture's edge: 0.02 rad
+    for a quadratic probe, 0.1 rad with C21, C23 and C30; C21 and C23 within 5%;
+  - shot noise from −600 Å to focus: right to three stated errors, or not valid;
+  - the check of the shift fit;
+  - autotune from scratch when the shifts are not valid.
+- **The taper:**
+  - The noiseless tests turn it off (`TAPER = 0`), since their scans repeat.
+  - Each pixel's image, moved by the defocus, sees the tapered edges differently. On those 110 Å
+    fields that biases the fit by 0.2 rad at the aperture's edge; without the taper it is
+    0.013–0.017 rad.
+  - The shot-noise test keeps the taper, on an object with an amorphous film (`--film`).
+
+### abTEM gate
+
+256 fits at both doses. **None is valid and wrong.**
+
+Valid fits and rms error of C21 and C23, at the paper's dose, 200 kV:
+
+| Specimen | In focus, fine step | Defocused, 1.98 Å | Near focus, 1.98 Å |
+| --- | --- | --- | --- |
+| Carbon | 3/3, 11 Å | 13/13, 16 Å | 2/3, 28 Å |
+| Au on carbon | 5/5, 15 Å | 12/12, 37 Å | 2/4, 19 Å |
+| Graphene bilayer | 1/1, 21 Å | 3/5, 90 Å | 1/2, 99 Å |
+| Twisted bilayer | 1/1, 16 Å | 2/5, 120 Å | 1/2, 37 Å |
+| MoS₂, 4 layers | 1/1, 41 Å | 6/6, 47 Å | 2/2, 61 Å |
+
+- **Errors:**
+  - Carbon, at the paper's dose: 18 of 19 valid; C21/C23 rms 17 Å against a stated error of 35 Å.
+  - Au: 19 of 21 valid; rms 31 Å against 91 Å.
+  - The jackknife σ is about half the scatter on Au and MoS₂. The stated error, with the model's
+    own term, is 2–3 times the scatter.
+- **Thickness, not crystallinity, limits it.** MoS₂ of 2.5 nm is fine. SrTiO₃ from 20 nm is always
+  refused: 7 of 34 SrTiO₃ fits are valid at the paper's dose and 10 at a tenth.
+- **80 kV:**
+  - In focus: graphene 9 Å, the twisted bilayer 14 Å, MoS₂ 20 Å.
+  - Defocused at 1.98 Å: graphene 2/5 valid (136 Å), the twisted bilayer 3/5 (83 Å), MoS₂ 5/6
+    (67 Å).
+  - At a tenth of the dose every graphene and twisted-bilayer fit is refused.
+- **Probe overlap matters, not strictly Nyquist sampling.** Defocused fits work at 1.98 Å on
+  carbon, Au and MoS₂. In focus needs a fine step, and near focus at 1.98 Å is often refused.
+- **Direct ptychography with the fitted χ:** the correlation with the projected potential, mean of
+  18 scans.
+
+  | Scans | C10 and C12 only | Fitted | True χ |
+  | --- | --- | --- | --- |
+  | Defocused | 0.67 | 0.82 | 0.83 |
+  | In focus | 0.91 | 0.96 | 0.96 |
+
+- **The shift fit near focus:** valid shift fits there were off by half the defocus or more,
+  sometimes with the wrong sign: on graphene at −600 Å they gave +130 Å. A valid transfer fit
+  that disagrees makes the calibration not valid.
+
+### Real data
+
+The 2026-11-03 Gd₂O₃ recordings: 256² positions at 1.976 Å, 30 mrad, 200 kV, binned 10, 20 and
+50 µs, binned 20 µs in focus, and unbinned (192²) 50 µs.
+
+- **The shift fit:** C10, C12, φ12, the rotation and the flip are the same as before to the last
+  digit, at both frame sizes. So are the verdicts: the defocused ones are valid, the in-focus one
+  is not (rms residual and rotation).
+- **The transfer fit** is valid on the four defocused recordings: C21 559–745 Å, C23 292–310 Å,
+  C30 8.8–9.6 µm.
+- **The two C10s differ.** C10 + b·C30 is 26–59 Å from the shifts' C10 (12–18%), against a
+  combined error of 15–17 Å: on a crystal the two fits see different depths.
+  - The check's first tolerance, a depth of field or 10% of C10, called three of these
+    calibrations not valid.
+  - It now needs three errors and a quarter of C10 together.
+
+### Caveats
+
+- `MODEL_RAD` (0.6 rad for C12 to C23) was tuned on one gate case.
+- **A mirror:** direct ptychography images with the fitted χ came out mirrored left to right
+  against abTEM's potential. The fitted angles match abTEM's, so the detector frame is right.
+  Check the scan axes on real data.
+- **Repeating scans:** the gate's scans repeat, like the tests'. Real scans do not, so their edges
+  add a leakage the gate does not measure.
+- **Not stress-tested:** the live path is unchanged with the default settings. The 120,000 fps
+  stress run comes with live tuning.
+- **Not checked against an instrument:** the corrector notation (C1, A1, B2, A2, C3).
+
+### Reproducing
+
+On jupiter, in `~/live4d-hoa-abtem`, with abTEM's environment: `sim.py` simulates a case (for
+example `--specimen carbon --c10 -350 --ab ho`; `--kv 80`, `--fine`, `--layers`, `--twist`).
+`eval4.py` runs `calibrate` on cases against their truth, one JSON line each, and `gallery.py`
+reconstructs with the quadratic, fitted and true χ. The Mac tests run as above.
+
 ## Commissioning, autotune and shadow-montage options, 2026-11-28
 
 The calibration tools (`tools/calibrate`, `tools/commission`), live aberration fitting

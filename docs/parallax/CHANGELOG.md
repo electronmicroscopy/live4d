@@ -17,6 +17,19 @@ guide ([GETTING_STARTED.md](GETTING_STARTED.md)).
   `direct_ptycho`, its metadata `direct_ptycho_*` and its file `parallax_direct_ptycho.npy`: scripts
   that read `obf` or `parallax_obf.npy` need the new names. The code is in
   `algorithms/direct_ptycho/`. The method is unchanged; the entries below keep the old name.
+- **Higher-order aberrations (C21, C23, C30)** are measured by `tools/calibrate`, with errors and a
+  verdict of their own. They come from a new fit of the direct ptychography transfer to all the
+  bright-field pixels (`algorithms/direct_ptycho/aberrations.py`), not from the image shifts: the
+  shifts' own estimate, a diagnostic until now, was 20–30% low, and near focus these aberrations
+  reverse the contrast of parts of the disk, so shifts align the images wrongly. The geometry
+  written to the YAML still comes from the shifts and has not changed. `calibration.json` keeps the
+  names of the old diagnostic and adds the errors; `higher_order_rms_px` is gone. A valid
+  transfer fit also checks the shifts: another handedness, a rotation more than 3° away, or a C10
+  apart by more than three errors and a quarter of it makes the calibration not valid, since near
+  focus the shifts can settle on a wrong geometry. The 2026-11-03 Gd₂O₃ recordings calibrate as
+  before. Tested against abTEM multislice: see [VALIDATION.md](VALIDATION.md).
+- **`tools/simulate_4dstem`** takes `--c21/--phi21`, `--c23/--phi23` and `--c30`, and `--film`:
+  an amorphous film, whose high frequencies hold these aberrations as carbon's do.
 - **Calibration numerics:** `live4d/algorithms/parallax/calibration.py` now holds them,
   shared by the tools and the live fit. Additions:
   - a fixed handedness (`fit_geometry(flip_cols=)`): det M tells it only while

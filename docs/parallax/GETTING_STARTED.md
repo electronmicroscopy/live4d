@@ -213,7 +213,10 @@ measured angle on that twin, not exactly 0° or 180°.
 - the **descan**: the disk's drift over the scan, which the live reconstruction assumes is
   none (after Lorenzen et al., bioRxiv 2026);
 - the shift fit of C10, C12/φ12, the rotation and the column flip, with bootstrap errors and a
-  check by the variance loss.
+  check by the variance loss. These are the values written to the YAML;
+- **all the aberrations up to C30**, from the direct ptychography transfer: C10, C12, C21 (coma),
+  C23 (threefold astigmatism) and C30, with errors and also as C1, A1, B2, A2 and C3. Parallax
+  corrects C10 and C12 only; the others tell you what to correct on the instrument.
 
 **What it writes:**
 - `calibration.yaml`: the `scan:` and `parallax:` blocks;
@@ -231,6 +234,26 @@ on zone axis, does not calibrate. Its virtual bright-field images are not rigidl
 (bend contours, dynamical diffraction). Calibrate on an amorphous area at the same camera length,
 keep the rotation, flip and centre, and set the defocus from the live image. Lattice refinement
 (`--refine-lattice`) is opt-in: on a busy specimen it can lock onto a narrow spike.
+
+**Higher-order aberrations.** The transfer fit has its own verdict, printed with its values:
+- It needs a thin specimen: amorphous carbon, particles on a film, 2D materials. On a thick
+  crystal (SrTiO₃ from about 20 nm) it is mostly not valid.
+- It works best in focus with a step near the probe's Nyquist sampling, and graphene needs that.
+  With a step several times larger, scan at a few hundred Å of defocus: near focus at such a step
+  about half the fits are not valid.
+- On a small field far from focus it is less accurate: the edges of the scan are tapered, and
+  each pixel's image, moved by the defocus, sees them differently (0.2 rad at the aperture's edge
+  over 110 Å at C10 = −1000 Å). Scan a few hundred Å.
+- C12, C21 and C23 are the reliable ones. C10 and C30 depend on the specimen's depth: C10 is on the
+  optical axis (the shift fit's holds part of C30), near the middle of a thin specimen, and on a
+  crystal that of its amorphous layers.
+- A radial distortion of the pattern on the detector looks like C30, and an error in the semiangle
+  or the angular sampling scales every value.
+- Give `--rotation-prior` if you know it. Without it the fit looks at every rotation, which takes
+  longer (about a minute on a CPU).
+- A valid transfer fit also checks the shift fit. If it puts the handedness, the rotation (by more
+  than 3°) or C10 (by more than a quarter and three errors) elsewhere, the calibration is not
+  valid: near focus the shifts can settle on a wrong geometry.
 
 ## The live run
 

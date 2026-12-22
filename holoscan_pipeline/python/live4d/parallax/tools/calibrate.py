@@ -121,10 +121,32 @@ def resolve_scan(given, meta: dict) -> tuple[tuple[int, int], str]:
 
 # ── report ─────────────────────────────────────────────────────────────────────
 
+def aberration_lines(ho: dict) -> list[str]:
+    """The aberrations fitted to the transfer, with their errors, in the polar and the corrector's
+    notation (A1 = C12, B2 = C21/3, A2 = C23, C3 = C30)."""
+    def err(*terms):
+        return math.hypot(*(ho["error"][t] for t in terms)) / math.sqrt(len(terms))
+
+    e10, e12, e21, e23, e30 = (err(*t) for t in (("c10",), ("c12a", "c12b"), ("c21a", "c21b"),
+                                                 ("c23a", "c23b"), ("c30",)))
+    lines = [
+        f"[calibrate] all aberrations, from the direct ptychography transfer (parallax corrects "
+        f"C10 and C12 only): C10 {ho['c10']:.1f} ± {e10:.1f} Å on the axis, C12 {ho['c12']:.1f} ± "
+        f"{e12:.1f} Å at {ho['phi12_deg']:.0f}°, C21 {ho['c21']:.0f} ± {e21:.0f} Å at "
+        f"{ho['phi21_deg']:.0f}°, C23 {ho['c23']:.0f} ± {e23:.0f} Å at {ho['phi23_deg']:.0f}°, "
+        f"C30 {ho['c30'] / 1e4:.2f} ± {e30 / 1e4:.2f} µm, rotation {ho['rotation_deg']:.2f}°",
+        f"[calibrate]   as a corrector names them: C1 {ho['c10']:.1f} Å, A1 {ho['c12']:.1f} Å, "
+        f"B2 {ho['c21'] / 3:.0f} Å, A2 {ho['c23']:.0f} Å, C3 {ho['c30'] / 1e4:.2f} µm (a radial "
+        f"distortion of the pattern on the detector looks like C3); the model explains "
+        f"{100 * ho['explained']:.0f}% of the signal above shot noise"]
+    if not ho["valid"]:
+        lines.append("[calibrate]   NOT VALID: " + "; ".join(ho["reasons"]))
+    return lines
+
+
 def report(cal: Calibration) -> list[str]:
     d, g, ho, sig = cal.disk, cal.geometry, cal.higher_orders, cal.sigma
     radius_mrad = d.radius * cal.angular_sampling
-    edge_c30 = abs(ho["c30"]) * (cal.semiangle * 1e-3) ** 3              # Å at the disk edge
     if cal.angular_sampling_derived:
         sampling = (f"angular sampling {cal.angular_sampling:.4f} mrad/px derived from the "
                     f"nominal semiangle {cal.semiangle:g} mrad")
@@ -163,13 +185,7 @@ def report(cal: Calibration) -> list[str]:
         f"{cal.depth_of_field:.0f} Å)",
         f"[calibrate] the twin (C10 {-g['c10']:.1f} Å, rotation "
         f"{_wrap_deg(g['rotation_deg'] + 180):.2f}°) gives the same shifts",
-        f"[calibrate] beyond quadratic (diagnostic; parallax corrects quadratic aberrations "
-        f"only): with C30 {ho['c30'] / 1e4:.2f} ± {sig.get('c30', 0) / 1e4:.2f} µm "
-        f"({edge_c30 / cal.scan_sampling:.2f} scan px of shift at {cal.semiangle:g} mrad), C21 "
-        f"{ho['c21']:.0f} Å at {ho['phi21_deg']:.0f}°, C23 {ho['c23']:.0f} Å at "
-        f"{ho['phi23_deg']:.0f}° and C10 {ho['c10']:.1f} Å the rms residual drops to "
-        f"{cal.higher_order_rms_px:.3f} px (probe aberrations, or radial distortion of the "
-        f"pattern on the detector)",
+        *aberration_lines(ho),
     ]
     if cal.loss:
         lo = cal.loss
@@ -252,7 +268,7 @@ def plot(cal: Calibration, path: Path) -> None:
     al = np.linspace(0, cal.semiangle, 50)
     ax[0, 3].axhline(g["c10"], color="tab:blue", ls="--", label="geometry C10")
     ax[0, 3].plot(al, ho["c10"] + ho["c30"] * (al * 1e-3) ** 2, color="tab:orange",
-                  label="C10 + C30 α² (diagnostic)")
+                  label="C10 + C30 α² (transfer fit)")
     ax[0, 3].set_xlabel("tilt α (mrad)")
     ax[0, 3].set_ylabel("s·α / α² (Å)")
     ax[0, 3].legend()
@@ -319,7 +335,7 @@ def plot(cal: Calibration, path: Path) -> None:
     fig.suptitle(f"C10 {g['c10']:.0f} Å (shift fit; settings' defocus {cal.c10:.0f} Å), "
                  f"θ {g['rotation_deg']:.2f}°, "
                  f"{'flipped' if g['flip_cols'] else 'unflipped'} columns, C12 {g['c12']:.0f} Å  "
-                 f"|  diagnostic: C30 {ho['c30'] / 1e4:.2f} µm")
+                 f"|  C21 {ho['c21']:.0f} Å, C23 {ho['c23']:.0f} Å, C30 {ho['c30'] / 1e4:.2f} µm")
     fig.tight_layout()
     fig.savefig(path, dpi=100)
     plt.close(fig)
@@ -345,6 +361,7 @@ def _yaml_header(cal: Calibration, recording: Path) -> str:
               f"{g['rotation_deg']:.3f} ± {sig.get('rotation_deg', 0):.3f} deg, C12 "
               f"{g['c12']:.1f} ± {sig.get('c12', 0):.1f} A at {g['phi12_deg']:.1f} deg, rms "
               f"{cal.shift_rms_px:.3f} scan px.",
+              *(x.removeprefix("[calibrate]").strip() for x in aberration_lines(cal.higher_orders)),
               "defocus/c12/phi12 are targets: tune the microscope to them with the live image.",
               "rotation, flip_cols and center hold for this camera length, binning and scan "
               "rotation."]

@@ -33,8 +33,10 @@ import time
 import numpy as np
 import torch
 
+from live4d.algorithms.direct_ptycho.aberrations import ScanFrequencies, Spectra, fitting
 from live4d.algorithms.parallax.calibration import (
     _wrap_deg,
+    aberration_summary,
     bootstrap_sigma,
     bright_field_plan,
     c12_ab,
@@ -42,6 +44,8 @@ from live4d.algorithms.parallax.calibration import (
     fit_reasons,
     group_sums,
     measure_shifts_steps,
+    quadratic_projection,
+    transfer_plan,
 )
 
 MODES = ("off", "measure", "follow")
@@ -62,6 +66,16 @@ GROUP_COUNTS = 1e6
 MIN_CONTRAST = 1e-4
 #: below this shift at the disk edge (scan px) a fit cannot tell the geometry (too near focus)
 MIN_EDGE_SHIFT_PX = 0.5
+#: invalid transfer fits from the last valid one before the next starts from scratch
+TRANSFER_MISSES = 3
+
+
+def _energy(wavelength: float) -> float:
+    """The beam energy (eV) of an electron `wavelength` (Å): `_electron_wavelength` inverted,
+    p² = 2meE + (eE/c)²."""
+    m, e, c, h = 9.109383e-31, 1.602177e-19, 299792458.0, 6.62607e-34
+    p2, a = (h / (wavelength * 1e-10)) ** 2, (e / c) ** 2
+    return (math.sqrt((2 * m * e) ** 2 + 4 * a * p2) - 2 * m * e) / (2 * a)
 
 
 def _raw_float(raw: torch.Tensor, kind: str) -> torch.Tensor:
@@ -81,7 +95,8 @@ class AutotuneTracker:
 
     def __init__(self, acc, *, mode: str = "measure", params=PARAMS, every_s: float = 2.0,
                  rows: int = 0, apply=None, rotation_offset_deg: float = 0.0,
-                 group_target: int = 256, bootstrap: int = 100, max_positions: int = MAX_POSITIONS):
+                 group_target: int = 256, bootstrap: int = 100, max_positions: int = MAX_POSITIONS,
+                 higher_orders: bool = False):
         if acc.accumulate != "latest":
             raise ValueError("autotune fits the frames of accumulate: latest")
         unknown = set(params) - set(PARAMS)
@@ -106,6 +121,15 @@ class AutotuneTracker:
         self.fit_device = torch.device("cpu") if acc.device.type == "mps" else acc.device
         self.group_target = int(group_target)
         self._set_plan(bright_field_plan(acc.geometry, target=self.group_target))
+        # the transfer fit (C21, C23, C30 too): its tiles, read in the same pass as the groups,
+        # the frequencies it fits (for a region's shape and step) and its last valid fit
+        self.higher_orders = bool(higher_orders)
+        self._tiles = transfer_plan(acc.geometry) if self.higher_orders else None
+        self._tile_group = (torch.as_tensor(self._tiles.column_group, device=self.device)
+                            if self._tiles is not None else None)
+        self._frequencies: tuple | None = None
+        self._transfer: tuple | None = None    # (start values, model) of the last valid fit
+        self._transfer_misses = 0              # invalid fits from it since
         self._held = np.zeros(self.n, dtype=bool)
         self._max_id = -1
         self._job = None
@@ -219,7 +243,7 @@ class AutotuneTracker:
         t_wall = time.perf_counter()
         first, total = r0 * nx, (r1 - r0) * nx
         lo = 0
-        sums = None
+        sums = tiles = None
         while lo < total:
             hi = min(lo + CHUNK, total)
             pos = torch.arange(first + lo, first + hi, device=self.device)
@@ -233,6 +257,11 @@ class AutotuneTracker:
                 sums = torch.zeros((self.plan.n_groups, total), dtype=torch.float32,
                                    device=self.device)
             sums[:, lo:hi] = group_sums(values, self._column_group, self.plan.n_groups).T
+            if self._tiles is not None:
+                if tiles is None:
+                    tiles = torch.zeros((self._tiles.n_groups, total), dtype=torch.float32,
+                                        device=self.device)
+                tiles[:, lo:hi] = group_sums(values, self._tile_group, self._tiles.n_groups).T
             lo = hi
             self._sync()
             yield
@@ -264,7 +293,7 @@ class AutotuneTracker:
         shifts = -d * step                                           # engine shifts, Å
         rotation = math.degrees(geo.rotation_angle or 0.0)
         fit = fit_geometry(plan.kappa, shifts, rotation, geo.flip_cols)
-        sigma = bootstrap_sigma(plan.kappa, shifts, fit, self.bootstrap, higher=False)
+        sigma = bootstrap_sigma(plan.kappa, shifts, fit, self.bootstrap)
         keep = fit["inliers"]
         rms = float(np.sqrt((fit["resid"][keep] ** 2).sum(1).mean()) / step)
         outliers = int((~keep).sum())
@@ -276,7 +305,7 @@ class AutotuneTracker:
             reasons.append(f"the shifts are too small to fit: {edge:.2f} scan px at the disk edge "
                            f"(defocus more)")
         a, bb = c12_ab(fit["c12"], fit["phi12_deg"])
-        return {"c10": fit["c10"], "c12": fit["c12"], "phi12_deg": fit["phi12_deg"],
+        out = {"c10": fit["c10"], "c12": fit["c12"], "phi12_deg": fit["phi12_deg"],
                 "c12a": a, "c12b": bb,
                 "rotation": _wrap_deg(fit["rotation_deg"] + self.rotation_offset_deg),
                 "sigma": {"c10": sigma.get("c10", 0.0), "c12a": sigma.get("c12a", 0.0),
@@ -286,6 +315,71 @@ class AutotuneTracker:
                 "valid": not reasons, "reasons": reasons, "rows": [r0, r1], "bin": b,
                 "iterations": iterations, "time": time.monotonic(),
                 "wall_s": time.perf_counter() - t_wall}
+        if tiles is not None:
+            tiles = tiles.view(-1, r1 - r0, nx)[:, :ry * b, :rx * b]
+            if b > 1:
+                tiles = tiles.reshape(len(tiles), ry, b, rx, b).sum(dim=(2, 4))
+            out["higher"] = yield from self._transfer_steps(tiles, step, fit, not reasons)
+            out["wall_s"] = time.perf_counter() - t_wall
+        return out
+
+    def _transfer_steps(self, tiles: torch.Tensor, step: float, shifts: dict, valid: bool):
+        """All the aberrations (`fitting`) from the tiles' (K, Ny, Nx) counts over the region, a
+        solve a unit: from the last valid fit, with C10, C12 and the rotation of the shifts when
+        those are valid, else from scratch at the rotation and handedness of the shifts, or of the
+        geometry in use where the shifts are not valid."""
+        yield                                                  # after the shift fit's unit
+        geo, t0 = self.acc.geometry, time.perf_counter()
+        energy, semiangle = _energy(float(geo.wavelength)), float(geo.semiangle_cutoff)
+        tiles = tiles.to(self.fit_device)
+        key = (tuple(tiles.shape[1:]), step, energy, semiangle)
+        if self._frequencies is None or self._frequencies[0] != key:
+            self._frequencies = (key, ScanFrequencies(
+                tiles.shape[1:], step, energy, semiangle, self._tiles.kappa, self._tiles.pixel,
+                device=self.fit_device))
+            yield
+        spectra = Spectra.of(self._frequencies[1], tiles)
+        del tiles
+        yield
+        b = quadratic_projection(self.plan.kappa)            # the shifts see C10 + b·C30
+        if self._transfer is not None:
+            start, model = self._transfer
+            start = dict(start)
+            if valid:
+                a, bb = c12_ab(shifts["c12"], shifts["phi12_deg"])
+                start.update(c10=shifts["c10"] - b * start["c30"], c12a=a, c12b=bb,
+                             rotation_deg=shifts["rotation_deg"])
+            start["c10"] -= start.pop("focus")                # the model's own C10
+            steps = fitting(spectra, start, model=model)
+        else:
+            # from scratch: at the shifts' rotation, or, where they are not valid (on crystals
+            # they mostly are not), at the geometry in use
+            c10, turn = ((shifts["c10"], math.radians(shifts["rotation_deg"])) if valid else
+                         (float(geo.aberration_coefs.get("C10", 0.0)),
+                          float(geo.rotation_angle or 0.0)))
+            steps = fitting(spectra, c10_range=max(1200.0, 2 * abs(c10)), rotations=[turn],
+                            flips=(bool(geo.flip_cols),))
+        solves = 0
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                found = done.value
+                break
+            solves += 1
+            yield
+        out = aberration_summary(found, semiangle, energy)
+        out.update(c10_quadratic=out["c10"] + b * out["c30"], solves=solves,
+                   wall_s=time.perf_counter() - t0)
+        if out["valid"]:
+            self._transfer = ({**found.values, "flip_cols": found.flip_cols,
+                               "focus": found.focus}, found.model)
+            self._transfer_misses = 0
+        elif self._transfer is not None:
+            self._transfer_misses += 1
+            if self._transfer_misses >= TRANSFER_MISSES:     # lost it: from scratch again
+                self._transfer = None
+        return out
 
     def _blank(self, region, t_wall: float, reason: str) -> dict:
         """An invalid fit that measured nothing."""
@@ -321,6 +415,8 @@ class AutotuneTracker:
         result["phi12_deg"] = math.degrees(math.atan2(result["c12b"], result["c12a"])) / 2
         result.update({k: fit[k] for k in ("sigma", "rms_px", "rows", "bin", "time",
                                            "iterations", "groups", "outliers")})
+        if "higher" in fit:
+            result["higher"] = fit["higher"]
         result["n"] = len(self.history)
         self.result = result
         self.state, self.note = "live", ""

@@ -36,10 +36,16 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--defocus` | `-2000.0` | Target defocus C10 (Å), abTEM convention (negative = underfocus); also the actual one unless --defocus-schedule. |
 | `--c12` | `0.0` | Target astigmatism C12 (Å). |
 | `--phi12` | `0.0` | Astigmatism angle phi12 (degrees). |
+| `--c21` | `0.0` | Axial coma C21 (Å). |
+| `--phi21` | `0.0` | Axial coma angle phi21 (degrees). |
+| `--c23` | `0.0` | Threefold astigmatism C23 (Å). |
+| `--phi23` | `0.0` | Threefold astigmatism angle phi23 (degrees). |
+| `--c30` | `0.0` | Spherical aberration C30 (Å; 1 µm = 10000). |
 | `--rotation` | `-15.0` | Scan/detector rotation (degrees). |
 | `--detector-layout` | `rows,cols` | Write the frames transposed/mirrored like this detector layout (run.py --detector-layout): rows,cols \| rows,-cols \| -rows,cols \| -rows,-cols \| cols,rows \| cols,-rows \| -cols,rows \| -cols,-rows. |
 | `--dose` | `2000.0` | Electron dose (e/Å²) for Poisson counts; 0 = noiseless expected counts (.npy only). |
 | `--n-particles` | `None` | Particles in the phase object (default: ~30%% area coverage). |
+| `--film` | `0.0` | Add an amorphous film of this rms phase (rad), its power out to about 1/Å as carbon's: the high frequencies the transfer fit reads C21, C23 and C30 from (default: none). |
 | `--passes` | `1` | Scan the area this many times in one series (ids continue past the scan). |
 | `--defocus-schedule` | `None` | The microscope's actual C10 (Å) on each pass; --defocus stays the target. Plain numbers (e.g. -2600, not -2.6e3). |
 | `--c12-schedule` | `None` | The actual C12 (Å) on each pass (at --phi12); --c12 stays the target. |
