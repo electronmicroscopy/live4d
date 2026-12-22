@@ -109,7 +109,7 @@ class LiveControl:
             sink.replace_accumulator(new)
         self.acc = new
         if hasattr(old, "close"):
-            old.close()                    # what follows it (OBF) stops, its buffers freed
+            old.close()          # what follows it (direct ptychography) stops, its buffers freed
         return f"{mode}: a new image from the next frames"
 
 

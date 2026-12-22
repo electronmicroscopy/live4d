@@ -1,10 +1,13 @@
 """The live aberration fit (`live4d.parallax.autotune`) on simulated scans whose geometry is
 known: measure reports it, follow applies it (directly, and through the viewer's queued path),
 an invalid fit is never applied, it steps only inside its owners' calls within its budget and
-share (beside OBF), and the viewer's switches move it between off, measure and follow.
+share (beside direct ptychography), and the viewer's switches move it between off, measure and
+follow, and add the transfer fit (higher orders) or take it away.
 
 The simulations are quadratic (C10, C12/φ12) with a column-flipped detector; the YAML starts
-detuned (C10 −800 Å for −1000 Å, rotation −12° for −15°, no C12 for 120 Å at 25°)."""
+detuned (C10 −800 Å for −1000 Å, rotation −12° for −15°, no C12 for 120 Å at 25°). Those with
+C21, C23 and C30 too (on a film, defocused and in focus) check that follow applies them from the
+transfer fit, and in focus takes C10, C12 and the rotation from it."""
 
 from __future__ import annotations
 
@@ -17,7 +20,7 @@ import pytest
 
 from live4d.algorithms.parallax.engine import ParallaxAccumulator, preprocess_geometry
 from live4d.parallax.autotune import AutotuneTracker
-from live4d.parallax.ingest.sink import ACC_LOCK, OBF_STEP_S, BatchSink
+from live4d.parallax.ingest.sink import ACC_LOCK, DIRECT_PTYCHO_STEP_S, BatchSink
 from live4d.parallax.tools.simulate_4dstem import SimParams, Simulation
 
 C10, C12, PHI12, ROT = -1000.0, 120.0, 25.0, -15.0
@@ -113,8 +116,9 @@ def _runtime(tmp_path, p, g, **settings):
 
     cfg = PipelineConfig(batch_size=64, scan=dict(width=SCAN[1], height=SCAN[0]), parallax=dict(
         enabled=True, energy=float(p.energy), semiangle=float(p.semiangle),
-        angular_sampling=float(p.angular_sampling), scan_sampling=float(g.scan_step), defocus=-800.0, rotation=-12.0, flip_cols=True,
-        accumulate="latest", autotune_every=0.0, out_dir=str(tmp_path), **settings))
+        angular_sampling=float(p.angular_sampling), scan_sampling=float(g.scan_step), flip_cols=True,
+        accumulate="latest", autotune_every=0.0, out_dir=str(tmp_path),
+        **{"defocus": -800.0, "rotation": -12.0, **settings}))
     return ParallaxRuntime(cfg, device="cpu")
 
 
@@ -189,33 +193,71 @@ def test_an_invalid_fit_is_never_applied(tmp_path):
     runtime.close()
 
 
-def test_the_sink_steps_autotune_then_obf_one_per_batch(sim96):
-    """Each follower saves up its own share of the intervals into steps of OBF_STEP_S, at most
-    one steps per batch (autotune first), and the load scale applies to both."""
-    from live4d.parallax.obf import ObfTracker
+def test_the_sink_steps_autotune_then_direct_ptycho_one_per_batch(sim96):
+    """Each follower saves up its own share of the intervals into steps of DIRECT_PTYCHO_STEP_S, at
+    most one steps per batch (autotune first), and the load scale applies to both."""
+    from live4d.parallax.direct_ptycho import DirectPtychoTracker
 
     p, g, frames = sim96
     acc = ParallaxAccumulator(_geometry(p, g), device="cpu", accumulate="latest", wrap_ids=True)
     fit = AutotuneTracker(acc, mode="measure")
-    obf = ObfTracker(acc, enabled=False)
+    direct_ptycho = DirectPtychoTracker(acc, enabled=False)
     calls = []
     fit.step = lambda budget: calls.append(("autotune", budget)) or False
-    obf.step = lambda budget: calls.append(("obf", budget)) or False
-    sink = BatchSink(acc, obf_share=0.4, autotune_share=0.4)
+    direct_ptycho.step = lambda budget: calls.append(("direct_ptycho", budget)) or False
+    sink = BatchSink(acc, direct_ptycho_share=0.4, autotune_share=0.4)
     try:
         assert sink._budget(0.25, 0.01, 0.0, False) == pytest.approx(0.0025)
         for k in range(4):                                         # 4 ms each per batch
             sink.feed(frames[k * 16:(k + 1) * 16], np.arange(k * 16, (k + 1) * 16),
                       interval_s=0.01, queued_s=0.0)
-        # batch 2: both reach 8 ms, autotune steps; batch 3: OBF (12 ms saved up); batch 4:
-        # autotune again
-        assert [c[0] for c in calls] == ["autotune", "obf", "autotune"]
+        # batch 2: both reach 8 ms, autotune steps; batch 3: direct ptychography (12 ms saved up);
+        # batch 4: autotune again
+        assert [c[0] for c in calls] == ["autotune", "direct_ptycho", "autotune"]
         assert [c[1] for c in calls] == [pytest.approx(0.008), pytest.approx(0.012),
                                          pytest.approx(0.008)]
-        assert OBF_STEP_S == pytest.approx(0.008)
-        sink.obf_scale = 0.0                                       # a busy branch: neither
+        assert DIRECT_PTYCHO_STEP_S == pytest.approx(0.008)
+        sink.direct_ptycho_scale = 0.0                             # a busy branch: neither
         sink.feed(frames[64:80], np.arange(64, 80), interval_s=0.01, queued_s=0.0)
-        assert fit.share_scale == 0 and obf.share_scale == 0 and len(calls) == 3
+        assert fit.share_scale == 0 and direct_ptycho.share_scale == 0 and len(calls) == 3
+    finally:
+        acc.close()
+
+
+def test_a_step_past_its_budget_is_paid_back(sim96):
+    """A follower's step that takes longer than its budget (a unit of the transfer fit can) is paid
+    back from its next budgets, while the other follower steps; the debt stops at
+    FOLLOWER_DEBT_MAX_S, so a one-off is not paid back for seconds."""
+    from live4d.parallax.direct_ptycho import DirectPtychoTracker
+    from live4d.parallax.ingest.sink import FOLLOWER_DEBT_MAX_S
+
+    p, g, frames = sim96
+    acc = ParallaxAccumulator(_geometry(p, g), device="cpu", accumulate="latest", wrap_ids=True)
+    fit = AutotuneTracker(acc, mode="measure")
+    direct_ptycho = DirectPtychoTracker(acc, enabled=False)
+    calls, cost = [], [0.03]
+    fit.step = lambda budget: calls.append("autotune") or time.sleep(cost[0]) or False
+    direct_ptycho.step = lambda budget: calls.append("direct_ptycho") or False
+    sink = BatchSink(acc, direct_ptycho_share=0.4, autotune_share=0.4)
+    k = 0
+
+    def feed():
+        nonlocal k
+        sink.feed(frames[k * 16:(k + 1) * 16], np.arange(k * 16, (k + 1) * 16) % len(frames),
+                  interval_s=0.01, queued_s=0.0)                  # 4 ms each per batch
+        k += 1
+
+    try:
+        feed(), feed()                                            # autotune: 8 ms, then 30 ms
+        assert calls == ["autotune"] and -0.1 < sink._credit["autotune"] <= 0.008 - 0.03
+        for _ in range(3):                                        # still paying: the other steps
+            feed()
+        assert calls == ["autotune", "direct_ptycho", "direct_ptycho"]
+        assert sink._credit["autotune"] < 0
+        cost[0] = 0.15
+        while calls.count("autotune") < 2:
+            feed()
+        assert sink._credit["autotune"] == pytest.approx(-FOLLOWER_DEBT_MAX_S)
     finally:
         acc.close()
 
@@ -223,14 +265,14 @@ def test_the_sink_steps_autotune_then_obf_one_per_batch(sim96):
 def test_idle_gives_each_follower_its_share(tmp_path, sim96):
     p, g, frames = sim96
     runtime = _runtime(tmp_path, p, g, autotune="measure", autotune_share=0.25,
-                       compute_obf=True, obf_share=0.5)
+                       compute_direct_ptycho=True, direct_ptycho_share=0.5)
     runtime.start_series((96, 96), SCAN)
     calls = []
     runtime.acc.autotune.step = lambda b: calls.append(("autotune", b)) or False
-    runtime.acc.obf.step = lambda b: calls.append(("obf", b)) or False
+    runtime.acc.direct_ptycho.step = lambda b: calls.append(("direct_ptycho", b)) or False
     runtime.idle(0.1)
     runtime.idle(0.0)                                              # tuning only
-    assert calls == [("autotune", pytest.approx(0.025)), ("obf", pytest.approx(0.05))]
+    assert calls == [("autotune", pytest.approx(0.025)), ("direct_ptycho", pytest.approx(0.05))]
     runtime.finish_series()
     runtime.close()
 
@@ -257,10 +299,41 @@ def test_the_viewer_switches_move_the_fit_between_modes(tmp_path, sim96):
     assert tracker.mode == "off" and runtime.args.autotune == "off"
     control.update({"autotune_follow": True})                      # follow implies the fit
     assert tracker.mode == "follow"
+    assert not tracker.higher_orders and tracker._tiles is None    # quadratic by default
+    control.update({"higher_orders": True})
+    assert runtime.args.higher_orders and tracker.higher_orders and tracker._tiles is not None
     control.update({"reset": True})
-    assert tracker.mode == "off"
+    assert tracker.mode == "off" and not tracker.higher_orders and tracker._tiles is None
     runtime.finish_series()
     runtime.close()
+
+
+def test_the_transfer_fit_follows_higher_orders_alone(sim96):
+    """Quadratic by default, whatever `params` lists: a fit of the whole field is the shifts'
+    alone. Switching the higher orders on drops the fit under way (it read no tiles) and starts the
+    next at once; switching them off forgets the transfer fit's results, which the viewer no longer
+    shows."""
+    p, g, frames = sim96
+    acc = ParallaxAccumulator(_geometry(p, g), device="cpu", accumulate="latest", wrap_ids=True)
+    tracker = AutotuneTracker(acc, mode="measure", every_s=0.0, bootstrap=20)
+    assert "c21" in tracker.params and not tracker.higher_orders and tracker._tiles is None
+    acc.process(frames, np.arange(len(frames)))
+    with ACC_LOCK:
+        assert _until(lambda: tracker.step(0.05), lambda: tracker.last is not None)
+        assert tracker.last["rows"] == [0, SCAN[0]] and "higher" not in tracker.last
+        assert "higher" not in tracker.meta()["autotune"] and \
+            not tracker.meta()["autotune"]["higher_orders"]
+        tracker.step(1e-4)                                         # a fit under way
+        assert tracker._job is not None
+        tracker.set_higher_orders(True)
+        assert tracker._job is None and tracker._tiles is not None
+        assert tracker._tile_group is not None and tracker.meta()["autotune"]["higher_orders"]
+        tracker.step(1e-4)                                         # the next starts at once
+        assert tracker._job is not None
+        tracker.higher_result = {"c21a": 1.0}                      # as from a valid transfer fit
+        tracker.set_higher_orders(False)
+        assert tracker._job is None and tracker._tiles is None and tracker.higher_result is None
+    acc.close()
 
 
 def test_scan_mode_refuses_autotune(tmp_path, sim96):
@@ -297,6 +370,85 @@ def test_the_region_of_the_most_recent_rows(sim96):
     tracker.max_positions = 600                                    # binned to fit
     assert tracker._region() == (0, ny, 2)
     acc.close()
+
+
+def test_higher_orders_start_from_the_geometry_in_use_without_valid_shifts():
+    """In focus the shifts tell nothing, as on most crystals: the shift fit is not valid, yet the
+    transfer fit runs, from scratch at the geometry in use, a unit at a time; it is right (within
+    3 of its errors and 0.3 rad at the aperture's edge) or not valid. On the first pass's rows
+    held so far only the shift fit runs."""
+    from live4d.algorithms.direct_ptycho.aberrations import _edge_phase
+
+    p, g, frames = _sim(96, aberrations={"C10": 0.0})
+    acc = ParallaxAccumulator(_geometry(p, g), device="cpu", accumulate="latest", wrap_ids=True)
+    tracker = AutotuneTracker(acc, mode="measure", every_s=0.0, bootstrap=20, higher_orders=True)
+    half = len(frames) // 2
+    acc.process(frames[:half], np.arange(half))
+    with ACC_LOCK:
+        assert _until(lambda: tracker.step(0.05), lambda: tracker.last is not None)
+    assert tracker.last["rows"] == [0, SCAN[0] // 2] and "higher" not in tracker.last
+    acc.process(frames[half:], np.arange(half, len(frames)))
+    tracker.last = None
+    durations = []
+
+    def step():
+        t0 = time.perf_counter()
+        with ACC_LOCK:
+            tracker.step(0.002)
+        durations.append(time.perf_counter() - t0)
+
+    assert _until(step, lambda: tracker.last is not None, timeout=300.0)
+    assert not tracker.last["valid"]                               # the shift fit
+    higher = tracker.last["higher"]
+    assert higher["solves"] > 10 and "no valid shift fit" not in " ".join(higher["reasons"])
+    assert max(durations) < 2.0                                    # a unit at a time (CPU)
+    if higher["valid"]:
+        edge = _edge_phase(float(p.semiangle), float(p.energy))
+        for t in ("c10", "c12a", "c12b", "c21a", "c21b", "c23a", "c23b"):    # all 0 here
+            assert abs(higher[t]) < max(3 * higher["error"][t], 0.3 / edge[t]), (t, higher[t])
+    acc.close()
+
+
+_HIGHER = {"C12": 20.0, "phi12": 0.5, "C21": 1500.0, "phi21": -0.7, "C23": 900.0, "phi23": 0.9,
+           "C30": 2e5}
+
+
+@pytest.mark.parametrize("c10, step, start", [(-600.0, 1.5, -500.0), (0.0, 0.5, -50.0)])
+def test_follow_applies_the_higher_orders(tmp_path, c10, step, start):
+    """higher_orders, on a film at 2e4 e/Å² with C21, C23 and C30 of 0.6 to
+    2.2 rad at the aperture's edge: follow sets them in the arguments and the geometry, within
+    0.4 rad at the edge. Defocused the shifts give C10, C12 and the rotation; in focus they are not
+    valid, and the transfer fit gives them, C10 as the shifts' quadratic fit (C10 + b·C30)."""
+    from live4d.algorithms.direct_ptycho.aberrations import _edge_phase
+    from live4d.algorithms.parallax.calibration import shift_projection
+
+    p, g, frames = _sim(96, semiangle=20, angular_sampling=20 / (0.3 * 96), scan_step=step,
+                        aberrations={"C10": c10, **_HIGHER}, dose=2e4, film=0.1)
+    runtime = _runtime(tmp_path, p, g, defocus=start, autotune="follow", higher_orders=True)
+    _feed(runtime, frames, 96)
+    tracker = runtime.acc.autotune
+    assert tracker.higher_orders
+    assert _until(lambda: runtime.idle(0.2),
+                  lambda: getattr(runtime.args, "c30", None) is not None, timeout=120.0)
+    args, edge = runtime.args, _edge_phase(20.0, float(p.energy))
+    for name, n in (("21", 1), ("23", 3)):
+        c, phi = _HIGHER[f"C{name}"], _HIGHER[f"phi{name}"]
+        got = getattr(args, f"c{name}") * np.exp(1j * n * math.radians(getattr(args, f"phi{name}")))
+        assert abs(got - c * np.exp(1j * n * phi)) * edge[f"c{name}a"] < 0.4, (name, got)
+    assert abs(args.c30 - _HIGHER["C30"]) * edge["c30"] < 0.4, args.c30
+    coefs = runtime.acc.geometry.aberration_coefs
+    assert coefs["C30"] == args.c30 and coefs["phi21"] == pytest.approx(math.radians(args.phi21))
+    assert abs((args.rotation - ROT + 180) % 360 - 180) < max(3 * tracker.result["sigma"]["rotation"], 0.1)
+    quadratic = c10 + shift_projection(runtime.acc.geometry) * _HIGHER["C30"]
+    dof = g.wavelength / 0.02**2
+    assert abs(args.defocus - quadratic) < dof / 4, (args.defocus, quadratic)
+    assert tracker.result["source"] == ("shifts" if c10 else "transfer")
+    assert tracker.last["valid"] is bool(c10) and tracker.last["geometry_valid"]
+    _, _, meta = runtime.acc.snapshot()
+    fit = meta["autotune"]["fit"]
+    assert fit["c21a"]["valid"] and "transfer fit" in fit["c21a"]["note"]
+    runtime.finish_series()
+    runtime.close()
 
 
 @pytest.mark.parametrize("frames_kind", ["zeros", "in_focus"])

@@ -286,7 +286,8 @@ def summary(folder: Path, session: dict) -> dict:
             "lattice_refinement": ({"used": rf["used"], "gain": round(rf["gain"], 2),
                                     "band_per_A": [round(v, 3) for v in rf["band"]]}
                                    if rf else None),
-            "apparent_c30_um": round(cal["higher_orders"]["c30"] / 1e4, 2),
+            "apparent_c30_um": (round(cal["higher_orders"]["c30"] / 1e4, 2)
+                                if cal["higher_orders"] else None),
             "flags": cal["flags"],
             "live_flags": rec.get("live"),
             "recon": {n: recon_status(folder, rid, n) for n in names},

@@ -127,8 +127,8 @@ class PipelineApp:
         if parallax:
             runtime = self.parallax_runtime
 
-            # Service mode keeps the graph across scans: a clock lets queued tuning and OBF go on
-            # between them. A finite run ends at END, so it needs none.
+            # Service mode keeps the graph across scans: a clock lets queued tuning and direct
+            # ptychography go on between them. A finite run ends at END, so it needs none.
             ticked = not finite
 
             class BoundParallax(TickedParallaxOp if ticked else ParallaxOp):

@@ -3,8 +3,10 @@
   • `ParallaxAccumulator.set_geometry`: "latest" re-renders the frames it holds, exactly what a
     fresh reconstruction with the new geometry gives; the other modes restart their image; the
     bright-field pixels can't change;
-  • `LiveControl`: C10 / rotation / C12 (as a, b) into `args` and the running accumulator, the
-    accumulate mode switched with a new accumulator handed to the sink, reset, refusals;
+  • `LiveControl`: C10 / rotation / C12 (as a, b) into `args` and the running accumulator, and
+    C21 / C23 / C30 into direct ptychography's alone (parallax unchanged), their sliders shown
+    with the "higher orders" switch or a value set, the accumulate mode switched with a new
+    accumulator handed to the sink, reset, refusals;
   • the viewer's /params (GET, POST) only with a control;
   • and through the runner: tune a replayed recording after the replay, then Ctrl-C saves the
     tuned image and prints its flags.
@@ -157,26 +159,92 @@ def test_control_retunes_switches_modes_and_resets():
             control.update(bad)
 
 
+def test_the_higher_orders_leave_parallax_unchanged():
+    """C21, C23 and C30 are direct ptychography's alone: parallax keeps its image and its shifts,
+    the geometry carries them (in radians), and the tuned flags say them."""
+    algo, args = _args("--accumulate", "latest")
+    control = LiveControl(algo, args)
+    acc = algo.build(args)
+    sink = BatchSink(acc, live_publisher=None, live_every=1e9)
+    control.attach(acc, lambda: sink)
+    frames = _frames(seed=7)
+    for s in range(0, _NPOS, 40):
+        sink.feed(frames[s:s + 40], np.arange(s, min(s + 40, _NPOS)))
+    before, shifts = acc.result().copy(), acc.geometry.shifts.copy()
+    state = control.update({"c21a": 300.0, "c21b": -400.0, "c23a": 0.0, "c23b": 250.0, "c30": 2.0})
+    assert "parallax unchanged" in state["note"]
+    assert args.c21 == pytest.approx(500.0) and args.phi21 == pytest.approx(
+        math.degrees(math.atan2(-400, 300)))
+    assert args.c23 == pytest.approx(250.0) and args.phi23 == pytest.approx(30.0)
+    assert args.c30 == pytest.approx(2e4) and args.defocus == -1.5e4
+    coefs = acc.geometry.aberration_coefs
+    assert coefs["C21"] == pytest.approx(500.0) and coefs["C30"] == pytest.approx(2e4)
+    assert coefs["phi23"] == pytest.approx(math.radians(30.0)) and coefs["C10"] == -1.5e4
+    np.testing.assert_array_equal(acc.result(), before)
+    np.testing.assert_array_equal(acc.geometry.shifts, shifts)
+    flags = algo.tuned_flags(args)
+    assert "--c21=500.0" in flags and "--c23=250.0" in flags and "--phi23=30.0" in flags
+    assert "--c30=20000" in flags and "--defocus=-15000.0" in flags
+    meta = acc.snapshot()[2]
+    assert meta["C30"] == pytest.approx(2e4) and meta["phi23_deg"] == pytest.approx(30.0)
+    state = control.update({"c10": -1.2e4})               # a quadratic change re-renders as before
+    assert "re-rendered" in state["note"] and acc.geometry.aberration_coefs["C30"] == pytest.approx(2e4)
+
+
+def test_the_higher_orders_switch_shows_their_sliders():
+    """Quadratic by default: the higher orders' sliders are listed hidden (so that a reset
+    restores them) until the "higher orders" switch or a value set shows them; nothing applied is
+    hidden. The switch needs accumulate latest, says its flag, and a reset turns it off and the
+    values back."""
+    def hidden(state):
+        return {p["name"]: p.get("hidden", False) for p in state["params"]}
+
+    algo, args = _args("--accumulate", "latest")
+    control = LiveControl(algo, args)
+    state = control.state()
+    assert not args.higher_orders and all(hidden(state)[n] for n in ("c21a", "c23b", "c30"))
+    state = control.update({"higher_orders": True})
+    assert args.higher_orders and not any(hidden(state).values())
+    assert "--higher-orders" in state["flags"] and "transfer fit" in state["note"]
+    assert dict((s["name"], s["value"]) for s in state["switches"])["higher_orders"]
+    state = control.update({"c23b": 300.0, "higher_orders": False})
+    assert not args.higher_orders and not any(hidden(state).values())   # C23 is set
+    assert "keep the values set" in state["note"]
+    state = control.update({"reset": True})
+    assert not args.higher_orders and args.c23 == pytest.approx(0.0)
+    assert all(hidden(state)[n] for n in ("c21a", "c23b", "c30"))
+    shown = LiveControl(*_args("--accumulate", "latest", "--c30=2e4")).state()
+    assert not hidden(shown)["c30"] and not hidden(shown)["c21a"]
+    on = LiveControl(*_args("--accumulate", "latest", "--higher-orders")).state()
+    assert not any(hidden(on).values()) and "--higher-orders" in on["flags"]
+    scan_algo, scan_args = _args("--higher-orders")
+    scan = LiveControl(scan_algo, scan_args)
+    assert all(hidden(scan.state())[n] for n in ("c21a", "c30"))   # no direct ptychography
+    with pytest.raises(ValueError, match="accumulate latest"):
+        scan.update({"higher_orders": True})
+
+
 def _step_until(acc, cond, budget=0.05, timeout=60.0):
-    """Step OBF as the live tick does between batches, until `cond()`."""
+    """Step direct ptychography as the live tick does between batches, until `cond()`."""
     deadline = time.monotonic() + timeout
     while not cond() and time.monotonic() < deadline:
         with ACC_LOCK:
-            acc.obf.step(budget)
+            acc.direct_ptycho.step(budget)
     return cond()
 
 
-def test_control_obf_weights_and_channel():
-    """OBF from the viewer: the "OBF weights" switch builds the Gram for the geometry and again
-    after a retune, without reconstructing; the on-demand channel "obf" reconstructs while it is
-    shown; neither in a mode without a store; a mode switch stops the old tracker; reset restores
-    the configured values."""
-    from live4d.algorithms.obf.core import geometry_key
+def test_control_direct_ptycho_weights_and_channel():
+    """Direct ptychography from the viewer: the "direct ptychography weights" switch builds the Gram
+    for the geometry and again after a retune, without reconstructing; the on-demand channel
+    "direct_ptycho" reconstructs while it is shown; neither in a mode without a store; a mode switch
+    stops the old tracker; reset restores the configured values."""
+    from live4d.algorithms.direct_ptycho.core import geometry_key
 
     algo, args = _args("--accumulate", "latest")
-    for flag in ("--compute-obf", "--precompute-obf-weights"):
-        assert algo.check_args(_args(flag)[1]) == [f"{flag} needs --accumulate latest (OBF "
-                                                   "follows the frames its store holds)"]
+    for flag in ("--compute-direct-ptycho", "--precompute-direct-ptycho-weights"):
+        assert algo.check_args(_args(flag)[1]) == [
+            f"{flag} needs --accumulate latest (direct ptychography follows the frames its store "
+            "holds)"]
     pub = _Publisher()
     control = LiveControl(algo, args, publisher=pub)
     acc = algo.build(args)
@@ -186,40 +254,42 @@ def test_control_obf_weights_and_channel():
     for s in range(0, _NPOS, 40):
         sink.feed(frames[s:s + 40], np.arange(s, min(s + 40, _NPOS)))
     state = control.state()
-    assert getattr(acc, "obf", None) is None
+    assert getattr(acc, "direct_ptycho", None) is None
     assert [(w["name"], w["value"]) for w in state["switches"]] == [
-        ("obf_weights", False), ("autotune", False), ("autotune_follow", False)]
-    assert [(c["name"], c["active"]) for c in state["channels"]] == [("obf", False)]
+        ("direct_ptycho_weights", False), ("higher_orders", False), ("autotune", False),
+        ("autotune_follow", False)]
+    assert [(c["name"], c["active"]) for c in state["channels"]] == [("direct_ptycho", False)]
     try:
-        state = control.update({"obf_weights": True})            # the weights only
-        assert args.precompute_obf_weights and "--precompute-obf-weights" in state["flags"]
-        tracker = acc.obf
+        state = control.update({"direct_ptycho_weights": True})  # the weights only
+        assert args.precompute_direct_ptycho_weights
+        assert "--precompute-direct-ptycho-weights" in state["flags"]
+        tracker = acc.direct_ptycho
         assert not tracker.enabled and tracker._held.all()       # attached to a full store
         assert _step_until(acc, lambda: tracker.weights_state() == "ready")
         assert tracker._shadow is None                           # nothing reconstructed
         with ACC_LOCK:
             _, names, meta = acc.snapshot()
-        assert "obf" not in names and meta["obf_weights_state"] == "ready"
+        assert "direct_ptycho" not in names and meta["direct_ptycho_weights_state"] == "ready"
         control.update({"c10": -1.2e4})                          # a retune: the weights again
         assert tracker.weights_state() == "building"
         assert _step_until(acc, lambda: tracker._setup.key == geometry_key(acc.geometry))
 
-        state = control.update({"obf": True})                    # OBF chosen in the channel list
-        assert args.compute_obf and tracker.enabled and state["channels"][0]["active"]
-        assert pub.frames[-1][1]["channels"][-1] == "obf"         # there at once (the stand-in)
+        state = control.update({"direct_ptycho": True})          # chosen in the channel list
+        assert args.compute_direct_ptycho and tracker.enabled and state["channels"][0]["active"]
+        assert pub.frames[-1][1]["channels"][-1] == "direct_ptycho"   # at once (the stand-in)
         assert _step_until(acc, lambda: tracker.state == "live")
         with ACC_LOCK:
-            assert acc.snapshot()[1][-1] == "obf"
-        control.update({"obf": False})                           # another channel chosen
-        assert not args.compute_obf and not tracker.enabled
+            assert acc.snapshot()[1][-1] == "direct_ptycho"
+        control.update({"direct_ptycho": False})                 # another channel chosen
+        assert not args.compute_direct_ptycho and not tracker.enabled
         with ACC_LOCK:
-            assert "obf" not in acc.snapshot()[1]
+            assert "direct_ptycho" not in acc.snapshot()[1]
         control.update({"mode": "swap"})                         # a new accumulator …
         assert control.acc.accumulate == "swap"
         assert tracker._closed and tracker._buffer is None       # … the old tracker stops
         state = control.state()
         assert not state["switches"][0]["available"] and not state["channels"][0]["available"]
-        for change in ({"obf": True}, {"obf_weights": True}):
+        for change in ({"direct_ptycho": True}, {"direct_ptycho_weights": True}):
             with pytest.raises(ValueError, match="latest"):
                 control.update(change)
     finally:
@@ -227,7 +297,7 @@ def test_control_obf_weights_and_channel():
         control.acc.close()
     state = control.update({"reset": True})                      # the configured values: all off
     assert state["mode"] == "latest" and not state["switches"][0]["value"]
-    assert not state["channels"][0]["active"] and not args.precompute_obf_weights
+    assert not state["channels"][0]["active"] and not args.precompute_direct_ptycho_weights
     control.acc.close()
 
 
@@ -278,9 +348,22 @@ def test_params_endpoint(viewer):
     base = viewer(control)
     assert _get(base + "/state")[1]["control"] is True
     status, state = _get(base + "/params")
-    assert status == 200 and [p["name"] for p in state["params"]] == ["c10", "rotation", "c12a", "c12b"]
+    assert status == 200 and [p["name"] for p in state["params"]] == [
+        "c10", "rotation", "c12a", "c12b", "c21a", "c21b", "c23a", "c23b", "c30"]
+    assert all("direct ptychography only" in p["title"] for p in state["params"][4:])
+    assert [p.get("hidden", False) for p in state["params"]] == [False] * 4 + [True] * 5
     status, state = _post(base + "/params", {"c10": -1.4e4})
     assert status == 200 and state["params"][0]["value"] == -1.4e4 and args.defocus == -1.4e4
+    status, state = _post(base + "/params", {"c21b": 500.0, "c30": 1.5})   # µm, in Å
+    assert status == 200 and args.c21 == pytest.approx(500.0) and args.phi21 == pytest.approx(90.0)
+    assert args.c30 == pytest.approx(1.5e4) and args.defocus == -1.4e4
+    values = {p["name"]: p["value"] for p in state["params"]}
+    assert values["c21a"] == pytest.approx(0, abs=0.1) and values["c21b"] == pytest.approx(500.0)
+    assert values["c30"] == pytest.approx(1.5)
+    assert not any(p.get("hidden") for p in state["params"])   # a value set: shown
+    scan = LiveControl(*_args())                          # scan mode: no direct ptychography
+    assert [p["name"] for p in _get(viewer(scan) + "/params")[1]["params"]
+            if not p.get("hidden")] == ["c10", "rotation", "c12a", "c12b"]
     with pytest.raises(urllib.error.HTTPError) as e:
         _post(base + "/params", {"nope": 1})
     assert e.value.code == 400
@@ -352,11 +435,11 @@ def test_queued_state_shows_what_was_asked():
     from live4d.parallax.control import QueuedLiveControl
     algo, args = _args("--accumulate", "latest")
     control = QueuedLiveControl(LiveControl(algo, args))
-    state = control.update({"obf": True, "c10": -1.2e4, "obf_weights": True})
+    state = control.update({"direct_ptycho": True, "c10": -1.2e4, "direct_ptycho_weights": True})
     assert state["note"] == "Tuning queued for the next parallax callback"
     assert state["channels"][0]["active"] and state["switches"][0]["value"]
     assert state["params"][0]["value"] == -1.2e4
-    assert not args.compute_obf and args.defocus != -1.2e4       # nothing applied yet
+    assert not args.compute_direct_ptycho and args.defocus != -1.2e4       # nothing applied yet
     state = control.update({"reset": True})                      # queued after: the configured values
     assert not state["channels"][0]["active"] and state["params"][0]["value"] == args.defocus
     with ACC_LOCK:

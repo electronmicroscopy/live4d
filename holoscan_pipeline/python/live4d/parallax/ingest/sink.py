@@ -28,49 +28,56 @@ def publish_snapshot(publisher, acc: Accumulator, *, final: bool = False) -> Non
         publisher.publish(acc.result(), final=final)
 
 
-#: a follower's (OBF's, autotune's) device time per batch at least and at most (its share)
-OBF_MIN_S, OBF_MAX_S = 0.0005, 0.05
-#: the followers of an accumulator the sink steps, in order: the live fit, then OBF
-FOLLOWERS = ("autotune", "obf")
-#: OBF's budget is saved up over batches into steps of at least this long: a step's own cost
-#: (gathering the positions, launching the deposit) is then a small part of it, and the branch
-#: still stalls for far less than it takes to fill the receiver's publication window
-OBF_STEP_S = 0.008
-#: the branch's load (its batches' time over their intervals, per LOAD_WINDOW_S) above which OBF's
-#: share halves, and below which it grows back (`BatchSink.obf_scale`)
+#: a follower's (direct ptychography's, autotune's) device time per batch, at least and at most
+DIRECT_PTYCHO_MIN_S, DIRECT_PTYCHO_MAX_S = 0.0005, 0.05
+#: the followers of an accumulator the sink steps, in order: the live fit, then direct ptychography
+FOLLOWERS = ("autotune", "direct_ptycho")
+#: direct ptychography's budget is saved up over batches into steps of at least this long: a step's
+#: own cost (gathering the positions, launching the deposit) is then a small part of it, and the
+#: branch still stalls for far less than it takes to fill the receiver's publication window
+DIRECT_PTYCHO_STEP_S = 0.008
+#: a step that runs past its budget is paid back from the follower's next budgets, up to this much:
+#: its units (a solve, a chunk) can be longer than a budget, and a one-off (a first call's kernels)
+#: is not paid back for seconds
+FOLLOWER_DEBT_MAX_S = 0.1
+#: the branch's load (its batches' time over their intervals, per LOAD_WINDOW_S) above which direct
+#: ptychography's share halves, and below which it grows back (`BatchSink.direct_ptycho_scale`)
 LOAD_HIGH, LOAD_LOW, LOAD_WINDOW_S = 0.8, 0.6, 0.5
 
 
 class BatchSink:
     """Fold batches into `acc`; print throughput every `print_every` batches; optionally publish a
     snapshot every `live_every` seconds, or every `live_every_rows` scan rows when that is > 0.
-    An accumulator followed by OBF (`acc.obf`) gets a step after each batch: `obf_share` of the
-    interval between batches, within [OBF_MIN_S, OBF_MAX_S], so that OBF's part of the branch
-    follows the frame rate. The live branch gives the source's interval (`interval_s`, from the
-    batches' publish times) and how long the batch waited (`queued_s`): a batch that waited longer
-    than the interval means the branch is behind, and OBF then waits. Without them (offline) the
-    interval is the time since the previous batch arrived here.
+    An accumulator followed by direct ptychography (`acc.direct_ptycho`) gets a step after each
+    batch: `direct_ptycho_share` of the interval between batches, within [DIRECT_PTYCHO_MIN_S,
+    DIRECT_PTYCHO_MAX_S], so that direct ptychography's part of the branch follows the frame rate.
+    The live branch gives the source's interval (`interval_s`, from the batches' publish times) and
+    how long the batch waited (`queued_s`): a batch that waited longer than the interval means the
+    branch is behind, and direct ptychography then waits. Without them (offline) the interval is the
+    time since the previous batch arrived here.
 
-    OBF also yields to the rest of the branch. It skips the batch that publishes a snapshot, and
-    its share is scaled by `obf_scale`, which halves while the branch's batches take more than
-    LOAD_HIGH of their intervals (live only) and grows back below LOAD_LOW. A stall of the branch
-    fills the receiver's publication window and then the source's buffers within tens of ms, so the
-    branch must keep up batch by batch, not only on average. The shares are saved up into steps of
-    OBF_STEP_S, so that at a high frame rate OBF steps every few batches, efficiently.
+    Direct ptychography also yields to the rest of the branch. It skips the batch that publishes a
+    snapshot, and its share is scaled by `direct_ptycho_scale`, which halves while the branch's
+    batches take more than LOAD_HIGH of their intervals (live only) and grows back below LOAD_LOW. A
+    stall of the branch fills the receiver's publication window and then the source's buffers within
+    tens of ms, so the branch must keep up batch by batch, not only on average. The shares are saved
+    up into steps of DIRECT_PTYCHO_STEP_S, so that at a high frame rate direct ptychography steps
+    every few batches, efficiently. A step longer than its budget is paid back from the next ones
+    (up to FOLLOWER_DEBT_MAX_S), so that each follower keeps to its share on average.
 
     The live fit of the geometry (`acc.autotune`, `live4d.parallax.autotune`) follows the same
     rules with its own `autotune_share` and credit, and the same load scale. At most one of the
     two steps per batch, the fit first, so the branch stalls for one step at a time."""
 
     def __init__(self, acc: Accumulator, *, print_every: int = 50, live_publisher=None,
-                 live_every: float = 0.2, live_every_rows: int = 0, obf_share: float = 0.4,
-                 autotune_share: float = 0.25):
+                 live_every: float = 0.2, live_every_rows: int = 0,
+                 direct_ptycho_share: float = 0.4, autotune_share: float = 0.25):
         self.print_every = print_every
         self.live_publisher = live_publisher
-        self.obf_share = float(obf_share)
-        self.shares = {"autotune": float(autotune_share), "obf": self.obf_share}
-        self.obf_scale = 1.0       # the followers' shares scaled down while the branch is busy
-        self._credit = dict.fromkeys(FOLLOWERS, 0.0)   # saved up towards a step of OBF_STEP_S, s
+        self.direct_ptycho_share = float(direct_ptycho_share)
+        self.shares = {"autotune": float(autotune_share), "direct_ptycho": self.direct_ptycho_share}
+        self.direct_ptycho_scale = 1.0   # the followers' shares scaled down while the branch is busy
+        self._credit = dict.fromkeys(FOLLOWERS, 0.0)   # s, saved up towards DIRECT_PTYCHO_STEP_S
         self._busy = self._span = 0.0   # this load window's batch time and intervals, s
         self._fed = None           # when the previous batch arrived here (offline: the interval)
         self._live_every_rows = int(live_every_rows)
@@ -147,14 +154,17 @@ class BatchSink:
             follower = getattr(self.acc, name, None)
             if follower is None:
                 continue
-            follower.share_scale = self.obf_scale
+            follower.share_scale = self.direct_ptycho_scale
             credit = self._credit[name] + self._budget(self.shares[name], gap, queued_s,
                                                        publishing)
-            self._credit[name] = min(credit, OBF_MAX_S)
-            if not stepped and self._credit[name] >= OBF_STEP_S:
+            self._credit[name] = min(credit, DIRECT_PTYCHO_MAX_S)
+            if not stepped and self._credit[name] >= DIRECT_PTYCHO_STEP_S:
                 with ACC_LOCK:
+                    began = time.perf_counter()
                     follower.step(self._credit[name])
-                self._credit[name] = 0.0
+                    spent = time.perf_counter() - began
+                self._credit[name] = max(min(0.0, self._credit[name] - spent),
+                                         -FOLLOWER_DEBT_MAX_S)
                 stepped = True
         self._last = time.perf_counter()
         if self.telemetry is not None:
@@ -181,18 +191,18 @@ class BatchSink:
 
     def _budget(self, share: float, gap, queued_s, publishing: bool) -> float:
         """A follower's device time for this batch, s: `share` of the interval times
-        `obf_scale`, within [OBF_MIN_S, OBF_MAX_S]; none while the branch is behind (the batch
-        waited longer than the interval), when this batch also publishes a snapshot, or at a
-        zero scale or share."""
+        `direct_ptycho_scale`, within [DIRECT_PTYCHO_MIN_S, DIRECT_PTYCHO_MAX_S]; none while the
+        branch is behind (the batch waited longer than the interval), when this batch also publishes
+        a snapshot, or at a zero scale or share."""
         behind = queued_s is not None and gap is not None and queued_s > gap
-        if behind or publishing or self.obf_scale <= 0 or share <= 0:
+        if behind or publishing or self.direct_ptycho_scale <= 0 or share <= 0:
             return 0.0
-        budget = self.obf_scale * share * (OBF_MAX_S if gap is None else gap)
-        return min(max(budget, OBF_MIN_S), OBF_MAX_S)
+        budget = self.direct_ptycho_scale * share * (DIRECT_PTYCHO_MAX_S if gap is None else gap)
+        return min(max(budget, DIRECT_PTYCHO_MIN_S), DIRECT_PTYCHO_MAX_S)
 
-    def _obf_budget(self, gap, queued_s, publishing: bool) -> float:
-        """OBF's device time for this batch (`_budget` at `obf_share`)."""
-        return self._budget(self.obf_share, gap, queued_s, publishing)
+    def _direct_ptycho_budget(self, gap, queued_s, publishing: bool) -> float:
+        """Direct ptychography's device time for this batch (`_budget` at `direct_ptycho_share`)."""
+        return self._budget(self.direct_ptycho_share, gap, queued_s, publishing)
 
     def _pace_load(self, busy_s: float, interval_s: float | None) -> None:
         """Track the branch's load, its batches' time over their source intervals (live only),
@@ -206,9 +216,10 @@ class BatchSink:
             return
         load = self._busy / self._span
         if load > LOAD_HIGH:
-            self.obf_scale = self.obf_scale / 2 if self.obf_scale > 1 / 16 else 0.0
-        elif load < LOAD_LOW and self.obf_scale < 1:
-            self.obf_scale = min(1.0, max(self.obf_scale, 1 / 16) * 1.25)
+            scale = self.direct_ptycho_scale
+            self.direct_ptycho_scale = scale / 2 if scale > 1 / 16 else 0.0
+        elif load < LOAD_LOW and self.direct_ptycho_scale < 1:
+            self.direct_ptycho_scale = min(1.0, max(self.direct_ptycho_scale, 1 / 16) * 1.25)
         self._busy = self._span = 0.0
 
     def _mark_seen(self, ids) -> None:

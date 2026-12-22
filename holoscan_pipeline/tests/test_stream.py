@@ -955,16 +955,16 @@ def _post(port, changes):
 
 
 def _latest_reference(shape, scan, ids, c10=-100):
-    """An independent CPU `latest` accumulator of `series_pixels` frames of series 1, and OBF of
-    the frames it holds in one call (`reconstruct_once`)."""
-    from live4d.algorithms.obf.core import reconstruct_once
+    """An independent CPU `latest` accumulator of `series_pixels` frames of series 1, and direct
+    ptychography of the frames it holds in one call (`reconstruct_once`)."""
+    from live4d.algorithms.direct_ptycho.core import reconstruct_once
     from live4d.algorithms.parallax.engine import ParallaxAccumulator, preprocess_geometry
     geo = preprocess_geometry(shape, scan, (2, 2), 300000, 4, angular_sampling=(1, 1),
                               aberration_coefs={"C10": c10}, rotation_angle=0)
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
     acc.process(np.stack([series_pixels(1, i, shape) for i in ids]), np.asarray(ids))
-    obf = reconstruct_once(acc._store, acc._visits, acc._store_kind, geo).numpy()
-    return acc.result(), obf
+    direct_ptycho = reconstruct_once(acc._store, acc._visits, acc._store_kind, geo).numpy()
+    return acc.result(), direct_ptycho
 
 
 def _rel(a, b):
@@ -972,44 +972,46 @@ def _rel(a, b):
 
 
 @pytest.mark.parametrize("shape", [(96, 96), (192, 192)])
-def test_parallax_live_obf_is_that_of_the_frames_held(shape, tmp_path, capfd):
-    """OBF configured on (`compute_obf`), stepped after each batch on the runtime stream and
-    finished at END of the finite acquisition; batches of 5 over 36 positions end partial."""
+def test_parallax_live_direct_ptycho_is_that_of_the_frames_held(shape, tmp_path, capfd):
+    """Direct ptychography configured on (`compute_direct_ptycho`), stepped after each batch on the
+    runtime stream and finished at END of the finite acquisition; batches of 5 over 36 positions end
+    partial."""
     pytest.importorskip("torch")
     ids = list(range(36))
-    settings = dict(_PARALLAX, compute_obf=True, out_dir=str(tmp_path))
+    settings = dict(_PARALLAX, compute_direct_ptycho=True, out_dir=str(tmp_path))
     _, results, plan, _ = run_series([(1, ids, shape)], scan=(6, 6), batch_size=5, queue_depth=2,
                                      parallax=settings, pixels=series_pixels)
     assert plan.ok and [result["images"] for result in results] == [36]
     assert "finishing the image of every frame held" in capfd.readouterr().out
-    recon, obf = _latest_reference(shape, (6, 6), ids)
+    recon, direct_ptycho = _latest_reference(shape, (6, 6), ids)
     np.testing.assert_allclose(np.load(tmp_path / "parallax_recon.npy"), recon, rtol=1e-6, atol=.001)
-    assert _rel(np.load(tmp_path / "parallax_obf.npy"), obf) < 1e-4
+    assert _rel(np.load(tmp_path / "parallax_direct_ptycho.npy"), direct_ptycho) < 1e-4
 
 
-def test_parallax_live_obf_chosen_mid_series_over_http(tmp_path):
-    """Choosing OBF in the viewer queues {"obf": true}; a parallax callback applies it, the
-    tracker attaches to the store already filling, and the finished image is that of every frame."""
+def test_parallax_live_direct_ptycho_chosen_mid_series_over_http(tmp_path):
+    """Choosing direct ptychography in the viewer queues {"direct_ptycho": true}; a parallax
+    callback applies it, the tracker attaches to the store already filling, and the finished image
+    is that of every frame."""
     pytest.importorskip("torch")
     port, chosen = _free_port(), []
 
     def choose(batch, positioned):
         if len(batch.image_ids) and not chosen:
-            chosen.append(_post(port, {"obf": True}))
+            chosen.append(_post(port, {"direct_ptycho": True}))
 
     ids = list(range(36))
     settings = dict(_PARALLAX, viewer_port=port, live_every=100, out_dir=str(tmp_path))
     run_series([(1, ids, (96, 96))], scan=(6, 6), batch_size=5, queue_depth=2,
                parallax=settings, pixels=series_pixels, batch_hook=choose)
     assert chosen
-    _, obf = _latest_reference((96, 96), (6, 6), ids)
-    assert _rel(np.load(tmp_path / "parallax_obf.npy"), obf) < 1e-4
+    _, direct_ptycho = _latest_reference((96, 96), (6, 6), ids)
+    assert _rel(np.load(tmp_path / "parallax_direct_ptycho.npy"), direct_ptycho) < 1e-4
 
 
-def test_parallax_service_tick_applies_tuning_and_obf_between_scans(tmp_path):
+def test_parallax_service_tick_applies_tuning_and_direct_ptycho_between_scans(tmp_path):
     """Service mode: after END no batch arrives, yet the branch's tick applies a queued C10
-    retune and OBF rebuilds its weights and sweeps the frames held again; the run's end saves
-    both (the retune re-renders `latest` exactly)."""
+    retune and direct ptychography rebuilds its weights and sweeps the frames held again; the run's
+    end saves both (the retune re-renders `latest` exactly)."""
     pytest.importorskip("torch")
     port, applied = _free_port(), []
 
@@ -1024,21 +1026,22 @@ def test_parallax_service_tick_applies_tuning_and_obf_between_scans(tmp_path):
         while runtime.control.revision == revision and time.monotonic() < deadline:
             time.sleep(0.02)
         applied.append(runtime.control.revision > revision)
-        obf = runtime.control.acc.obf
-        while obf.state != "live" and time.monotonic() < deadline:
+        direct_ptycho = runtime.control.acc.direct_ptycho
+        while direct_ptycho.state != "live" and time.monotonic() < deadline:
             time.sleep(0.02)
-        applied.append(obf.state == "live")
+        applied.append(direct_ptycho.state == "live")
 
     ids = list(range(36))
-    # OBF publishes at most every live_every: a long one would hold back the image after the retune
-    settings = dict(_PARALLAX, compute_obf=True, viewer_port=port, live_every=0.05,
+    # direct ptychography publishes at most every live_every: a long one would hold back the image
+    # after the retune
+    settings = dict(_PARALLAX, compute_direct_ptycho=True, viewer_port=port, live_every=0.05,
                     out_dir=str(tmp_path))
     run_series([(1, ids, (96, 96))], scan=(6, 6), batch_size=5, queue_depth=2, service=True,
                parallax=settings, pixels=series_pixels, after_series=retune)
     assert applied == [True, True]
-    recon, obf = _latest_reference((96, 96), (6, 6), ids, c10=-50000)
+    recon, direct_ptycho = _latest_reference((96, 96), (6, 6), ids, c10=-50000)
     np.testing.assert_allclose(np.load(tmp_path / "parallax_recon.npy"), recon, rtol=1e-6, atol=.001)
-    assert _rel(np.load(tmp_path / "parallax_obf.npy"), obf) < 1e-4
+    assert _rel(np.load(tmp_path / "parallax_direct_ptycho.npy"), direct_ptycho) < 1e-4
 
 
 def test_parallax_interruption_saves_partial_without_end(tmp_path, capfd):

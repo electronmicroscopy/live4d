@@ -34,8 +34,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-__all__ = ["ReadoutConfig", "Readout", "quadratic_aberration_surface", "fourier_filters",
-           "amplitude_crossover"]
+__all__ = ["ReadoutConfig", "Readout", "quadratic_aberration_surface", "aberration_surface",
+           "fourier_filters", "amplitude_crossover"]
 
 
 @dataclass(frozen=True)
@@ -66,6 +66,17 @@ def quadratic_aberration_surface(alpha, phi, wavelength: float, aberration_coefs
     C12 = aberration_coefs.get("C12", 0.0)
     phi12 = aberration_coefs.get("phi12", 0.0)
     return np.pi / wavelength * alpha**2 * (C10 + C12 * np.cos(2.0 * (phi - phi12)))
+
+
+def aberration_surface(alpha, phi, wavelength: float, aberration_coefs: dict):
+    """χ(α, φ) with C21, C23 and C30 too, in abTEM's polar convention: 2π/λ (α²/2 (C10 + C12
+    cos 2(φ − φ12)) + α³/3 (C21 cos(φ − φ21) + C23 cos 3(φ − φ23)) + α⁴/4 C30)."""
+    c = aberration_coefs.get
+    higher = (alpha**3 / 3 * (c("C21", 0.0) * np.cos(phi - c("phi21", 0.0))
+                              + c("C23", 0.0) * np.cos(3.0 * (phi - c("phi23", 0.0))))
+              + alpha**4 / 4 * c("C30", 0.0))
+    return (quadratic_aberration_surface(alpha, phi, wavelength, aberration_coefs)
+            + 2 * np.pi / wavelength * higher)
 
 
 def amplitude_crossover(wavelength: float, aberration_coefs: dict, keep) -> float | None:

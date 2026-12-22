@@ -1,7 +1,12 @@
 """Tests for `tools/calibrate_parallax.py`: the geometry measured from a simulated scan is the one
 it was simulated with, for every detector layout, and its `run.py` flags rebuild the simulator's
-own reconstruction geometry. The simulation is quadratic (C10, C12), so the higher-order
-diagnostic must find nothing."""
+own reconstruction geometry. That simulation is quadratic (C10, C12), so the transfer fit must
+find no higher orders; others have C21, C23 and C30 too, which it must find or call not valid.
+
+The simulations repeat with the scan, so the noiseless ones are fitted without the taper real scans
+need (`untapered`): on fields this small it would bias the fit by 0.2 rad at the aperture's edge,
+ten times these tests' bounds. The test with shot noise keeps it, on an object with an amorphous
+film, whose high frequencies hold C21, C23 and C30 as carbon's do."""
 
 from __future__ import annotations
 
@@ -15,8 +20,12 @@ import torch
 
 
 from live4d.parallax.algorithm import ParallaxAlgorithm  # noqa: E402
+from live4d.algorithms.direct_ptycho.aberrations import _edge_phase  # noqa: E402
 from live4d.algorithms.parallax.config import config_from_args  # noqa: E402
-from live4d.algorithms.parallax.engine import preprocess_geometry  # noqa: E402
+from live4d.algorithms.parallax.engine import (  # noqa: E402
+    _electron_wavelength,
+    preprocess_geometry,
+)
 from live4d.algorithms.parallax.orientation import (  # noqa: E402
     DETECTOR_LAYOUTS,
     layout_frames,
@@ -31,6 +40,14 @@ from live4d.parallax.tools.calibrate_parallax import (  # noqa: E402
 from live4d.parallax.tools.simulate_4dstem import SimParams, Simulation, reconstruct_flags  # noqa: E402
 
 C10, C12, PHI12, ROT = -1000.0, 120.0, 25.0, -15.0
+
+
+@pytest.fixture
+def untapered(monkeypatch):
+    """The transfer fit without the taper: the simulated scan repeats."""
+    from live4d.algorithms.direct_ptycho import aberrations
+
+    monkeypatch.setattr(aberrations, "TAPER", 0.0)
 
 
 @pytest.fixture(scope="module")
@@ -51,8 +68,23 @@ def _calibrate(p, g, frames, **kw):
                      g.scan_step, log=lambda *a: None, **kw)
 
 
+def _edge_errors(cal, p, rotation):
+    """|fitted − simulated| of the transfer fit's aberrations as the phase (rad) each is worth at
+    the edge of the aperture, and of the rotation as the phase it turns C10 by there."""
+    ab, h = p.aberrations.get, cal.higher_orders
+    k, a = 2 * np.pi / _electron_wavelength(p.energy), p.semiangle * 1e-3
+    true = {"c10": ab("C10", 0.0), "c30": ab("C30", 0.0)}
+    for name, n in (("12", 2), ("21", 1), ("23", 3)):
+        z = ab(f"C{name}", 0.0) * np.exp(1j * n * ab(f"phi{name}", 0.0))
+        true.update({f"c{name}a": z.real, f"c{name}b": z.imag})
+    order = {"c10": 2, "c12a": 2, "c12b": 2, "c30": 4}
+    out = {t: abs(h[t] - v) * k * a ** order.get(t, 3) / order.get(t, 3) for t, v in true.items()}
+    turn = np.deg2rad(_wrap_deg(h["rotation_deg"] - rotation))
+    return {**out, "rotation": abs(turn * true["c10"]) * k * a**2 / 2}
+
+
 @pytest.mark.parametrize("layout", list(DETECTOR_LAYOUTS))
-def test_recovers_every_layout(sim, layout):
+def test_recovers_every_layout(sim, layout, untapered):
     p, g, frames = sim
     rot_add, flip = DETECTOR_LAYOUTS[layout]
     true_rot = _wrap_deg(ROT + np.rad2deg(rot_add))
@@ -65,7 +97,140 @@ def test_recovers_every_layout(sim, layout):
     assert g["c12"] == pytest.approx(C12, abs=3)
     assert abs(_wrap_deg(2 * (g["phi12_deg"] - PHI12)) / 2) < 2
     assert cal.shift_rms_px < 0.05 and cal.outliers == 0
-    assert abs(cal.higher_orders["c30"]) < 1e4        # none simulated: < 1 µm
+    # the transfer fit agrees and finds no higher orders: errors in rad at the aperture's edge
+    assert cal.higher_orders["valid"], cal.higher_orders["reasons"]
+    assert max(_edge_errors(cal, p, true_rot).values()) < 0.02
+
+
+_HIGHER = {"C12": 20.0, "phi12": 0.5, "C21": 1500.0, "phi21": -0.7, "C23": 900.0, "phi23": 0.9,
+           "C30": 2e5}
+
+
+def _higher_sim(det, layout, c10=-600.0, dose=0.0, film=0.0):
+    p = SimParams(scan=(48, 48), detector=(det, det), semiangle=20,
+                  angular_sampling=20 / (0.3 * det), scan_step=1.5,
+                  aberrations={"C10": c10, **_HIGHER}, rotation_deg=ROT, detector_layout=layout,
+                  dose=dose, n_particles=8, film=film, seed=11)
+    s = Simulation(p, device="cpu")
+    cal = _calibrate(p, s.grid, np.concatenate([f for _, f in s.batches(512)]),
+                     rotation_prior=_wrap_deg(ROT + np.rad2deg(DETECTOR_LAYOUTS[layout][0])))
+    return p, cal, _wrap_deg(ROT + np.rad2deg(DETECTOR_LAYOUTS[layout][0]))
+
+
+@pytest.mark.parametrize("det, layout", [(96, "rows,cols"), (96, "cols,-rows"),
+                                         (192, "rows,-cols"), (192, "cols,rows")])
+def test_recovers_the_higher_orders(det, layout, untapered):
+    """C21, C23 and C30 worth 0.8 to 2.5 rad at the edge of the aperture, on both frame sizes and
+    four detector layouts, from a scan where the shifts give C10 + b·C30 alone."""
+    from live4d.algorithms.parallax.calibration import quadratic_projection
+
+    p, cal, rotation = _higher_sim(det, layout)
+    h = cal.higher_orders
+    assert h["valid"], h["reasons"]
+    errors = _edge_errors(cal, p, rotation)
+    assert max(errors.values()) < 0.1, errors
+    assert h["c21"] == pytest.approx(1500, rel=0.05) and h["c23"] == pytest.approx(900, rel=0.05)
+    assert _wrap_deg(h["phi21_deg"] - np.rad2deg(-0.7)) == pytest.approx(0, abs=3)
+    b = quadratic_projection(cal._kappa)
+    assert h["c10_quadratic"] == pytest.approx(h["c10"] + b * h["c30"])
+    assert cal.geometry["c10"] == pytest.approx(h["c10_quadratic"], rel=0.03)
+    assert cal.verdict["valid"], cal.verdict["reasons"]
+    settings, flags = cal.settings(), cal.flags()          # written for direct ptychography
+    assert settings["c21"] == pytest.approx(h["c21"], abs=0.1) and settings["c30"] == pytest.approx(
+        h["c30"], abs=10) and settings["phi23"] == pytest.approx(h["phi23_deg"], abs=0.01)
+    assert settings["defocus"] == pytest.approx(cal.c10, abs=0.1)    # the quadratic fit
+    assert f"--c21={h['c21']:.0f}" in flags and any(f.startswith("--c30=") for f in flags)
+    from live4d.parallax.settings import validate
+    validate(settings)
+
+
+def test_shifts_the_transfer_contradicts_are_not_valid():
+    """A shift geometry at another handedness, rotation or C10 than a valid transfer fit's is not
+    valid; one a transfer fit that is not valid disagrees with is judged by the shifts alone, and
+    so is a C10 apart by less than three of their errors or a quarter of it."""
+    from types import SimpleNamespace
+
+    from live4d.algorithms.parallax.calibration import contradiction
+
+    def cal(c10, rotation, valid=True, quadratic=-350.0, error=5.0, flip=False):
+        return SimpleNamespace(
+            geometry={"c10": c10, "rotation_deg": rotation, "flip_cols": flip},
+            higher_orders={"c10_quadratic": quadratic, "rotation_deg": 5.0, "flip_cols": False,
+                           "valid": valid, "error": {"c10_quadratic": error}},
+            sigma={"rotation_deg": 0.1, "c10": 1.0}, depth_of_field=28.0)
+
+    assert contradiction(cal(-345.0, 5.5)) == ""
+    assert "contradicts" in contradiction(cal(-250.0, 5.0))             # 100 Å: > 3σ and C10/4
+    assert "contradicts" in contradiction(cal(-345.0, -28.0))
+    assert "contradicts" in contradiction(cal(-345.0, 5.0, flip=True))
+    assert "contradicts" in contradiction(cal(+264.0, 5.0, quadratic=-55.0))   # as near focus
+    assert contradiction(cal(-250.0, -28.0, valid=False)) == ""
+    assert contradiction(cal(-343.0, 4.8, quadratic=-290.0)) == ""      # Gd₂O₃ r02: depths
+    assert contradiction(cal(-250.0, 5.0, error=40.0)) == ""            # within 3σ
+    assert contradiction(cal(348.0, -175.0)) == ""                      # the twin
+    assert "contradicts" in contradiction(cal(-348.0, -175.0))
+
+
+@pytest.mark.parametrize("c10", [-600.0, -100.0, 0.0])
+def test_higher_orders_with_shot_noise_are_right_or_not_valid(c10):
+    """At 2e4 e/Å² on a film of 0.1 rad rms, from well defocused to focus, tapered as real scans
+    are: a fit called valid is right to three of its stated errors (and to 0.6 rad at the edge);
+    the defocused one must be valid."""
+    p, cal, rotation = _higher_sim(96, "rows,cols", c10, dose=2e4, film=0.1)
+    h = cal.higher_orders
+    if c10 == -600.0:
+        assert h["valid"], h["reasons"]
+    if h["valid"]:
+        off = _edge_errors(cal, p, rotation)
+        stated = _edge_phase(p.semiangle, p.energy)
+        for term, phase in stated.items():
+            assert off[term] < min(3 * h["error"][term] * phase + 0.1, 0.6), term
+    else:                                                  # nothing written for them
+        assert not {"c21", "c23", "c30"} & set(cal.settings())
+        assert not any(f.startswith(("--c21", "--c30")) for f in cal.flags())
+
+
+def test_aberration_surface_and_its_differences():
+    """χ of every term against the sum written with the complex tilt ω = αx + iαy, Re of
+    C10 ωω̄/2, C12 ω̄²/2, C21 ω²ω̄/3 … (Krivanek's notation), and the transfer fit's terms and
+    differences against it."""
+    from live4d.algorithms.direct_ptycho import aberrations as A
+    from live4d.algorithms.parallax.readout import aberration_surface
+
+    ab = {"C10": -350.0, "C12": 40.0, "phi12": 0.6, "C21": 700.0, "phi21": -2.1, "C23": 400.0,
+          "phi23": 0.8, "C30": 9e4}
+    lam = _electron_wavelength(200e3)
+
+    def chi(ax, ay):
+        w = ax + 1j * ay
+        v = np.conj(w)
+        z = {n: ab[f"C{n}"] * np.exp(1j * m * ab[f"phi{n}"]) for n, m in (("12", 2), ("21", 1),
+                                                                         ("23", 3))}
+        s = (ab["C10"] * w * v / 2 + z["12"] * v**2 / 2 + z["21"] * w * v**2 / 3
+             + z["23"] * v**3 / 3 + ab["C30"] * (w * v) ** 2 / 4)
+        return 2 * np.pi / lam * s.real
+
+    ax, ay = np.random.default_rng(0).uniform(-0.03, 0.03, (2, 50))
+    want = chi(ax, ay)
+    np.testing.assert_allclose(
+        aberration_surface(np.hypot(ax, ay), np.arctan2(ay, ax), lam, ab), want, rtol=1e-9)
+    coefs = [ab["C10"], *(f(m * ab[f"phi{n}"]) * ab[f"C{n}"] for n, m in (("12", 2), ("21", 1), ("23", 3))
+                          for f in (np.cos, np.sin)), ab["C30"]]
+    tx, ty = torch.as_tensor(ax), torch.as_tensor(ay)
+    c = torch.tensor(coefs, dtype=torch.float64)
+    ours = torch.tensordot(c, A._surface(tx, ty), 1).numpy()
+    np.testing.assert_allclose(2 * np.pi / lam * ours, want, rtol=1e-9)
+    # χ(k) − χ(k − s), and its change as k turns, from the monomials of k
+    sx, sy = torch.as_tensor(np.random.default_rng(1).uniform(-0.03, 0.03, (2, 50)))
+    cubic = torch.einsum("n,bnm->bm", c, A._differences(sx, sy))
+    differ = lambda ax, ay: chi(ax, ay) - chi(ax - sx.numpy(), ay - sy.numpy())     # noqa: E731
+    got = (cubic * A._monomials(tx, ty).T).sum(1).numpy()
+    np.testing.assert_allclose(2 * np.pi / lam * got, differ(ax, ay), rtol=1e-6, atol=1e-9)
+    turned = (cubic @ torch.as_tensor(A._turning(), dtype=torch.float64)
+              * A._monomials(tx, ty).T).sum(1).numpy()
+    e = 1e-6
+    num = (differ(ax - e * ay, ay + e * ax) - differ(ax + e * ay, ay - e * ax)) / (2 * e)
+    np.testing.assert_allclose(2 * np.pi / lam * turned, num, rtol=1e-4, atol=1e-4)
 
 
 def test_twin_without_prior(sim):
@@ -247,12 +412,45 @@ def test_tool_recovers_the_geometry_at_both_sizes(tmp_path, det):
     assert g["c10"] / scale == pytest.approx(C10, rel=0.01)
     assert g["c12"] / scale == pytest.approx(C12, abs=4)
     assert cal.descan["fraction_of_radius"] < 0.02   # the specimen's own CoM contrast
-    blocks = yaml.safe_load((tmp_path / "cal" / "calibration.yaml").read_text())
+    text = (tmp_path / "cal" / "calibration.yaml").read_text()
+    assert "# as a corrector names them: C1 " in text and "C21 " in text
+    blocks = yaml.safe_load(text)
     assert blocks["scan"] == {"height": 48, "width": 48}
     par = validate(blocks["parallax"])
     assert par["enabled"] and par["flip_cols"] and par["defocus"] == pytest.approx(g["c10"], abs=0.1)
     assert par["c12"] == pytest.approx(g["c12"], abs=0.1)
     assert (tmp_path / "cal" / "calibration.json").exists()
+
+
+def test_tool_quadratic_skips_the_transfer_fit(tmp_path):
+    """--quadratic: the same shift fit without the transfer fit, whose tiles are not read; no
+    C21, C23 or C30 and no `higher_orders` in the settings, and a report, a header and a plot that
+    say so. Without it a valid transfer fit also sets `higher_orders`."""
+    import yaml
+
+    from live4d.parallax.settings import validate
+    from live4d.parallax.tools import calibrate as tool
+
+    p, meta, path = _sim_npy(tmp_path, 96)
+    full = tool.main(_tool_argv(p, meta, path, tmp_path / "full", "--rotation-prior", str(ROT)))
+    quad = tool.main(_tool_argv(p, meta, path, tmp_path / "quad", "--rotation-prior", str(ROT),
+                                "--quadratic"))
+    assert quad.verdict["valid"], quad.verdict
+    assert quad.higher_orders == {} and quad.loss["with_higher_orders"] is None
+    for key in ("c10", "c12", "phi12_deg", "rotation_deg", "flip_cols"):
+        assert quad.geometry[key] == pytest.approx(full.geometry[key], rel=1e-6, abs=1e-6), key
+    assert quad.timings["transfer_fit_s"] < 0.01 < full.timings["transfer_fit_s"]
+    text = (tmp_path / "quad" / "calibration.yaml").read_text()
+    assert "C21, C23 and C30: not fitted (--quadratic)" in text
+    assert "c21/c23/c30 are not written: not fitted (--quadratic)." in text
+    par = validate(yaml.safe_load(text)["parallax"])
+    assert par["enabled"] and par["c21"] is None and par["c30"] is None
+    assert par["higher_orders"] is False
+    assert "--higher-orders" not in quad.flags() and "--c21" not in " ".join(quad.flags())
+    full_par = yaml.safe_load((tmp_path / "full" / "calibration.yaml").read_text())["parallax"]
+    assert full_par.get("higher_orders", False) is bool(full.higher_settings())
+    assert ("--higher-orders" in full.flags()) is bool(full.higher_settings())
+    assert any("not fitted" in line for line in tool.report(quad))
 
 
 def _sim_grid(p):

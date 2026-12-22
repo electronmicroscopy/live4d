@@ -36,10 +36,16 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--defocus` | `-2000.0` | Target defocus C10 (Å), abTEM convention (negative = underfocus); also the actual one unless --defocus-schedule. |
 | `--c12` | `0.0` | Target astigmatism C12 (Å). |
 | `--phi12` | `0.0` | Astigmatism angle phi12 (degrees). |
+| `--c21` | `0.0` | Axial coma C21 (Å). |
+| `--phi21` | `0.0` | Axial coma angle phi21 (degrees). |
+| `--c23` | `0.0` | Threefold astigmatism C23 (Å). |
+| `--phi23` | `0.0` | Threefold astigmatism angle phi23 (degrees). |
+| `--c30` | `0.0` | Spherical aberration C30 (Å; 1 µm = 10000). |
 | `--rotation` | `-15.0` | Scan/detector rotation (degrees). |
 | `--detector-layout` | `rows,cols` | Write the frames transposed/mirrored like this detector layout (run.py --detector-layout): rows,cols \| rows,-cols \| -rows,cols \| -rows,-cols \| cols,rows \| cols,-rows \| -cols,rows \| -cols,-rows. |
 | `--dose` | `2000.0` | Electron dose (e/Å²) for Poisson counts; 0 = noiseless expected counts (.npy only). |
 | `--n-particles` | `None` | Particles in the phase object (default: ~30%% area coverage). |
+| `--film` | `0.0` | Add an amorphous film of this rms phase (rad), its power out to about 1/Å as carbon's: the high frequencies the transfer fit reads C21, C23 and C30 from (default: none). |
 | `--passes` | `1` | Scan the area this many times in one series (ids continue past the scan). |
 | `--defocus-schedule` | `None` | The microscope's actual C10 (Å) on each pass; --defocus stays the target. Plain numbers (e.g. -2600, not -2.6e3). |
 | `--c12-schedule` | `None` | The actual C12 (Å) on each pass (at --phi12); --c12 stays the target. |
@@ -66,6 +72,7 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--bootstrap` | `200` | Resamples for the standard errors. |
 | `--no-loss` | `True` | Skip the variance-loss check (and its verdict test). |
 | `--descan-block` | `None` | Scan positions per block edge for the descan map (default: 1/16 of the scan). |
+| `--quadratic` | `False` | Fit the parallax geometry alone (C10, C12/phi12, the rotation and the flip, from the shifts), without the transfer fit of all the aberrations, which also checks it near focus. C21, C23 and C30 are then not written. |
 | `--refine-lattice` | `False` | Also refine C10 on the lattice beyond the scan's Nyquist frequency (opt-in: on a dynamical or busy specimen it can lock onto a narrow spike; check the plot). |
 | `--refine-band` | `None` | With --refine-lattice: the band (1/Å) searched for lattice spots. |
 | `--refine-span` | `None` | With --refine-lattice: search C10 within ± this of the shift fit. |
@@ -98,11 +105,57 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--bootstrap` | `200` | Resamples for the standard errors. |
 | `--no-loss` | `True` | Skip the variance-loss check (and its verdict test). |
 | `--descan-block` | `None` | Scan positions per block edge for the descan map (default: 1/16 of the scan). |
+| `--quadratic` | `False` | Fit the parallax geometry alone (C10, C12/phi12, the rotation and the flip, from the shifts), without the transfer fit of all the aberrations, which also checks it near focus. C21, C23 and C30 are then not written. |
 | `--refine-lattice` | `False` | Also refine C10 on the lattice beyond the scan's Nyquist frequency (opt-in: on a dynamical or busy specimen it can lock onto a narrow spike; check the plot). |
 | `--refine-band` | `None` | With --refine-lattice: the band (1/Å) searched for lattice spots. |
 | `--refine-span` | `None` | With --refine-lattice: search C10 within ± this of the shift fit. |
 | `--device` | `None` | Torch device (default: cuda when available, else cpu). |
 | `--template` | `None` | A pipeline YAML to merge the result into (written as pipeline.yaml). |
+
+## `python -m live4d.parallax.tools.corrector`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+
+**steps**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `--semiangle` | `required` | mrad. |
+| `--energy` | `required` | eV. |
+| `--rad` | `1.5` | The phase each step should move at the aperture's edge: large against the fit's errors, small enough for the fit to follow. |
+
+**response**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `steps` | `required` | The STEPS YAML: each scan's report and knob offsets. |
+| `--out` | `required` | The response JSON to write. |
+| `--knobs` | `None` | The knobs to fit, in this order (default: all those stepped). |
+| `--gain` | `None` | The share of the change toward the targets recommended at once, in (0, 1] (default 0.5, or the response's). |
+| `--tolerance-rad` | `None` | An aberration within max(RAD, 2σ) of its target at the aperture's edge is left alone (default 0.2, or the response's). |
+| `--max-step` | `None` | The largest change of a knob (its units); without a response, of an aberration (nm, C3 µm). All changes are scaled down together. |
+| `--target` | `None` | The aberrations to drive and their targets: C1 nm, C3 µm, A1, B2 and A2 0 or X,Y nm (default A1=0 B2=0 A2=0). The others are held. |
+| `--free` | `None` | Aberrations neither driven nor held (default C1: the scans are defocused on purpose). |
+
+**recommend**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `report` | `required` | A report (or calibrate's calibration.json). |
+| `--response` | `None` | The response JSON (without it: aberration changes, in the scan's frame). |
+| `--json` | `False` | Print the recommendation as JSON. |
+| `--gain` | `None` | The share of the change toward the targets recommended at once, in (0, 1] (default 0.5, or the response's). |
+| `--tolerance-rad` | `None` | An aberration within max(RAD, 2σ) of its target at the aperture's edge is left alone (default 0.2, or the response's). |
+| `--max-step` | `None` | The largest change of a knob (its units); without a response, of an aberration (nm, C3 µm). All changes are scaled down together. |
+| `--target` | `None` | The aberrations to drive and their targets: C1 nm, C3 µm, A1, B2 and A2 0 or X,Y nm (default A1=0 B2=0 A2=0). The others are held. |
+| `--free` | `None` | Aberrations neither driven nor held (default C1: the scans are defocused on purpose). |
+
+**show**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `reports` | `required` | Reports, JSONL logs (aberrations.jsonl) or calibration.json files. |
 
 ## `python -m live4d.parallax.tools.calibrate_parallax`
 
@@ -259,7 +312,7 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--repeats` | `50` | Timed batches per measurement. |
 | `--accumulate` | `['all', 'latest']` | Accumulation modes to time (run.py --accumulate). |
 
-## `python -m live4d.parallax.scripts.bench_obf`
+## `python -m live4d.parallax.scripts.bench_direct_ptycho`
 
 | Parameter | Default | Description |
 | --- | --- | --- |
@@ -270,7 +323,7 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--batch` | `[512, 1024, 2048]` | Frames per deposit call. |
 | `--repeats` | `10` | Timed batches per measurement. |
 | `--fft-sizes` | `False` | Round the canvas's pixels per field of view up to 2^a 3^b 5^c sizes. |
-| `--full-band` | `False` | Patches holding OBF's whole band (quantem's patch_margin=None) instead of the output grid's band (the default, 2-4x faster per frame). |
+| `--full-band` | `False` | Patches holding the method's whole band (quantem's patch_margin=None) instead of the output grid's band (the default, 2-4x faster per frame). |
 
 ## `python scripts/compare_accumulate.py`
 
@@ -289,6 +342,11 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--rotation` | `None` | Scan/detector rotation (degrees). Required. |
 | `--c12` | `None` | Target astigmatism magnitude C12 (Å). Config default: 0. |
 | `--phi12` | `None` | Target astigmatism angle phi12 (degrees). Config default: 0. |
+| `--c21` | `None` | Axial coma C21 (Å), corrected by direct ptychography only: parallax stays quadratic, and --defocus stays its best quadratic fit (with --c30, direct ptychography's probe has C10 = --defocus − b·C30, b over the shift fit's bright-field groups). Config default: 0. |
+| `--phi21` | `None` | C21's angle phi21 (degrees). Direct ptychography only (see --c21). Config default: 0. |
+| `--c23` | `None` | Threefold astigmatism C23 (Å). Direct ptychography only (see --c21). Config default: 0. |
+| `--phi23` | `None` | C23's angle phi23 (degrees). Direct ptychography only (see --c21). Config default: 0. |
+| `--c30` | `None` | Spherical aberration C30 (Å; 1 µm = 10000). Direct ptychography only (see --c21). Config default: 0. |
 | `--upsampling` | `None` | Output-grid upsampling U >= 1 (finer grid → finer shifts); may be fractional: a round(N·U) grid of step/U pixels, each scan position rounded to its nearest pixel. Config default: 1. |
 | `--sync` | `None` | Shadow-montage synchronization Ns (Seifer et al.): sets --upsampling to Ns and \|C10\| to scan-sampling / (Ns · angular-sampling), so each detector pixel's shift is one output pixel; the sign of --defocus is kept. Ns may be fractional. |
 | `--energy` | `None` | Beam energy (eV; 300 kV = 300000). Required. |
@@ -309,17 +367,20 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--butterworth-order` | `12` | Steepness of the Butterworth low/high-pass edges. |
 | `--suppress-nyquist` | `auto` | Zero the Nyquist row/column of the output (auto: on when --upsampling > 1). |
 | `--band-limit` | `False` | Clamp the low-pass at the parallax band limit 2*alpha/lambda. |
-| `--phase-flip-polarity` | `phase` | The phase-flipped channel's sign (and OBF's, to match): phase = sign(sin chi), phase contrast positive; bright_field = its negative, scatterers dark as in the raw bright field (the shadow montage's). |
+| `--phase-flip-polarity` | `phase` | The phase-flipped channel's sign (and direct ptychography's, to match): phase = sign(sin chi), phase contrast positive; bright_field = its negative, scatterers dark as in the raw bright field (the shadow montage's). |
 | `--phase-flip-keep-amplitude` | `None` | Leave the amplitude-dominated low frequencies unflipped: where the flip's first lobe would invert the raw contrast, multiply it by -cos(pi q^2 / 2 q_c^2) up to q^2 = 2 q_c^2 (the shadow montage's overfocus correction, in physical units). Q = q_c in 1/Å; auto = 1/sqrt(4 lambda \|C10\|), where \|sin chi\| = \|cos chi\|. |
-| `--render-bin` | `1` | Average the live channels and saved images (OBF included) over B x B output pixels, after the filters. B must divide the output grid. |
-| `--precompute-obf-weights` | `False` | Build OBF's weights (its Gram: they depend on the probe, the bright-field pixels, the rotation and the output grid, not on the data) from the start and again after every retune, a step at a time beside the frames, so that choosing OBF in the viewer's channel list needs only a sweep of the frames held. The viewer's 'OBF weights' checkbox. |
-| `--compute-obf` | `False` | Reconstruct OBF from the start, as choosing it in the viewer's channel list does: the live channel `obf` and parallax_obf.npy, on the parallax output grid, for a run without a viewer. It follows the frames the store holds within --obf-share of the branch's time; slower than the frames, it lags and shows each position's newest frame. |
-| `--obf-share` | `0.4` | The share of the parallax branch's time OBF may take, on its stream: after each batch, this fraction of the time since the previous one (0.5-50 ms), saved up into steps of 8 ms, and of the live tick's period once no batch comes. Live, the share shrinks while the branch is busy. OBF keeps up with the frames when its rate times this share exceeds the frame rate. |
-| `--autotune` | `off` | Fit C10, C12/phi12 and the rotation to the shifts between the virtual bright-field images of the frames held, every --autotune-every seconds. measure: show the fit (± its error) beside the viewer's sliders; follow: also apply a valid fit that moved past a threshold, as moving the sliders would (moving one by hand drops back to measure). The viewer's 'fit aberrations' and 'apply fit' switches. |
-| `--autotune-params` | `['c10', 'c12', 'rotation']` | What follow mode applies: c10, c12 (C12 with phi12) and/or rotation. |
-| `--autotune-share` | `0.25` | The share of the parallax branch's time the fit may take, as --obf-share. |
+| `--render-bin` | `1` | Average the live channels and saved images (direct ptychography included) over B x B output pixels, after the filters. B must divide the output grid. |
+| `--precompute-direct-ptycho-weights` | `False` | Build direct ptychography's weights (its Gram: they depend on the probe, the bright-field pixels, the rotation and the output grid, not on the data) from the start and again after every retune, a step at a time beside the frames, so that choosing it in the viewer's channel list needs only a sweep of the frames held. The viewer's 'direct ptychography weights' checkbox. |
+| `--compute-direct-ptycho` | `False` | Reconstruct direct ptychography from the start, as choosing it in the viewer's channel list does: the live channel `direct_ptycho` and parallax_direct_ptycho.npy, on the parallax output grid, for a run without a viewer. It follows the frames the store holds within --direct-ptycho-share of the branch's time; slower than the frames, it lags and shows each position's newest frame. |
+| `--direct-ptycho-share` | `0.4` | The share of the parallax branch's time direct ptychography may take, on its stream: after each batch, this fraction of the time since the previous one (0.5-50 ms), saved up into steps of 8 ms, and of the live tick's period once no batch comes. Live, the share shrinks while the branch is busy. Direct ptychography keeps up with the frames when its rate times this share exceeds the frame rate. |
+| `--higher-orders` | `False` | C21, C23 and C30 live: the viewer's sliders for them (shown anyway when one is set), which direct ptychography alone corrects, and, with --autotune, the transfer fit that measures them, about half a second of work every fit, spread over the steps. Where the shifts are not valid (in focus, most crystals) the transfer fit gives C10, C12 and the rotation too. Without it the sliders and the fit are the quadratic ones. The viewer's 'higher orders' switch. |
+| `--autotune` | `off` | Fit C10, C12/phi12 and the rotation to the shifts between the virtual bright-field images of the frames held (and, with --higher-orders, all of them to the direct ptychography transfer), every --autotune-every seconds. measure: show the fit (± its error) beside the viewer's sliders; follow: also apply a valid fit that moved past a threshold, as moving the sliders would (moving one by hand drops back to measure). The viewer's 'fit aberrations' and 'apply fit' switches. |
+| `--autotune-params` | `['c10', 'c12', 'rotation', 'c21', 'c23', 'c30']` | What follow mode applies, of what is fitted: c10, c12 (C12 with phi12), rotation, c21, c23 and/or c30 (each with its angle; fitted with --higher-orders). Default: all of them. |
+| `--autotune-share` | `0.25` | The share of the parallax branch's time the fit may take, as --direct-ptycho-share. |
 | `--autotune-every` | `2.0` | Seconds between the starts of two fits. |
 | `--autotune-rows` | `0` | Fit the N most recently written scan rows (0: the whole field); fewer rows follow the microscope faster. |
+| `--corrector-reports` | `False` | At the end of each complete scan, fit its whole field (the shifts, then the transfer: C1, A1, B2, A2 and C3, whatever --autotune) and write aberrations_scanNNN.json and a line of aberrations.jsonl to --out-dir, with what to change. Nothing is sent to the corrector. |
+| `--corrector-response` | `` | The corrector's measured response (tools/corrector response), so that the reports recommend knob changes; without it they give the aberration changes, in the scan's frame. |
 
 ## `python scripts/session_report.py`
 

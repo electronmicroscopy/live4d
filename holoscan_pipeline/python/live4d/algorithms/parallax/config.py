@@ -114,6 +114,18 @@ def add_tuning_args(p) -> None:
                    help="Target astigmatism magnitude C12 (Å). Config default: 0.")
     p.add_argument("--phi12", type=float, default=None, metavar="DEG",
                    help="Target astigmatism angle phi12 (degrees). Config default: 0.")
+    only = "Direct ptychography only (see --c21). Config default: 0."
+    for name, label in (
+            ("c21", "Axial coma C21 (Å), corrected by direct ptychography only: parallax stays "
+                    "quadratic, and --defocus stays its best quadratic fit (with --c30, direct "
+                    "ptychography's probe has C10 = --defocus − b·C30, b over the shift fit's "
+                    "bright-field groups). Config default: 0."),
+            ("phi21", "C21's angle phi21 (degrees). " + only),
+            ("c23", "Threefold astigmatism C23 (Å). " + only),
+            ("phi23", "C23's angle phi23 (degrees). " + only),
+            ("c30", "Spherical aberration C30 (Å; 1 µm = 10000). " + only)):
+        p.add_argument(f"--{name}", type=float, default=None,
+                       metavar="DEG" if "phi" in name else "ANG", help=label)
     p.add_argument("--upsampling", type=float, default=None, metavar="U",
                    help="Output-grid upsampling U >= 1 (finer grid → finer shifts); may be "
                         "fractional: a round(N·U) grid of step/U pixels, each scan position "
@@ -179,9 +191,10 @@ def add_readout_args(p) -> None:
     g.add_argument("--band-limit", action="store_true",
                    help="Clamp the low-pass at the parallax band limit 2*alpha/lambda.")
     g.add_argument("--phase-flip-polarity", choices=("phase", "bright_field"), default="phase",
-                   help="The phase-flipped channel's sign (and OBF's, to match): phase = "
-                        "sign(sin chi), phase contrast positive; bright_field = its negative, "
-                        "scatterers dark as in the raw bright field (the shadow montage's).")
+                   help="The phase-flipped channel's sign (and direct ptychography's, to match): "
+                        "phase = sign(sin chi), phase contrast positive; bright_field = its "
+                        "negative, scatterers dark as in the raw bright field (the shadow "
+                        "montage's).")
     g.add_argument("--phase-flip-keep-amplitude", type=_q_or_auto, default=None, metavar="Q|auto",
                    help="Leave the amplitude-dominated low frequencies unflipped: where the "
                         "flip's first lobe would invert the raw contrast, multiply it by "
@@ -189,8 +202,9 @@ def add_readout_args(p) -> None:
                         "overfocus correction, in physical units). Q = q_c in 1/Å; auto = "
                         "1/sqrt(4 lambda |C10|), where |sin chi| = |cos chi|.")
     g.add_argument("--render-bin", type=int, default=1, metavar="B",
-                   help="Average the live channels and saved images (OBF included) over B x B "
-                        "output pixels, after the filters. B must divide the output grid.")
+                   help="Average the live channels and saved images (direct ptychography included) "
+                        "over B x B output pixels, after the filters. B must divide the output "
+                        "grid.")
 
 
 def _q_or_auto(value: str):
@@ -246,7 +260,8 @@ def resolve_sync(args) -> None:
 
 
 # Float-valued tuning flags whose natural values are often negative (e.g. underfocus C10).
-_TUNING_FLOAT_FLAGS = {"--defocus", "--rotation", "--c12", "--phi12", "--energy",
+_TUNING_FLOAT_FLAGS = {"--defocus", "--rotation", "--c12", "--phi12", "--c21", "--phi21",
+                       "--c23", "--phi23", "--c30", "--energy",
                        "--semiangle", "--angular-sampling", "--scan-sampling",
                        "--rotation-prior"}
 
@@ -295,6 +310,13 @@ def config_from_args(args, cfg: ParallaxConfig | None = None) -> ParallaxConfig:
         aberr["C12"] = args.c12
     if args.phi12 is not None:
         aberr["phi12"] = math.radians(args.phi12)
+    for name in ("21", "23"):
+        if getattr(args, f"c{name}", None) is not None:
+            aberr[f"C{name}"] = float(getattr(args, f"c{name}"))
+        if getattr(args, f"phi{name}", None) is not None:
+            aberr[f"phi{name}"] = math.radians(getattr(args, f"phi{name}"))
+    if getattr(args, "c30", None) is not None:
+        aberr["C30"] = float(args.c30)
     if aberr != cfg.aberration_coefs:
         overrides["aberration_coefs"] = aberr
 

@@ -105,7 +105,8 @@ class Algorithm(ABC):
     def live_params(self, args: argparse.Namespace) -> list[dict]:
         """The reconstruction parameters a viewer may tune while running, each a dict with
         `name`, `label`, `unit`, `value` (now), `step` and `span` (the slider's half range about
-        its starting value). Default: none."""
+        its starting value), and optionally `title` and `hidden` (not shown now, e.g. in another
+        mode; listed so that a reset restores it). Default: none."""
         return []
 
     def retune(self, acc: Accumulator, args: argparse.Namespace, values: dict) -> str:
@@ -119,15 +120,15 @@ class Algorithm(ABC):
         return []
 
     def live_switches(self, args: argparse.Namespace, acc: Accumulator | None) -> list[dict]:
-        """On/off options a viewer may flip while running (parallax: precompute OBF's weights),
-        each a dict with `name`, `label`, `value` (now), `available` (in the current mode) and
-        `title`; `retune` receives {name: bool}. A snapshot's `<name>_state` metadata, when there
-        is one, says what it is doing. Default: none."""
+        """On/off options a viewer may flip while running (parallax: precompute direct
+        ptychography's weights), each a dict with `name`, `label`, `value` (now), `available` (in
+        the current mode) and `title`; `retune` receives {name: bool}. A snapshot's `<name>_state`
+        metadata, when there is one, says what it is doing. Default: none."""
         return []
 
     def live_channels(self, args: argparse.Namespace, acc: Accumulator | None) -> list[dict]:
-        """Channels computed only while a viewer shows them (parallax: OBF), each a dict with
-        `name`, `label`, `active` (computed now) and `available` (in the current mode). A viewer
-        lists them with the published channels; choosing one sends `retune` {name: True}, and
+        """Channels computed only while a viewer shows them (parallax: direct ptychography), each a
+        dict with `name`, `label`, `active` (computed now) and `available` (in the current mode). A
+        viewer lists them with the published channels; choosing one sends `retune` {name: True}, and
         leaving it {name: False}. Default: none."""
         return []

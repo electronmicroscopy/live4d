@@ -1,16 +1,17 @@
-"""Optimum bright field (OBF) direct ptychography, frame by frame, on the parallax geometry.
+"""Direct ptychography with the optimum bright-field (OBF) weighting, frame by frame, on the
+parallax geometry.
 
 A port of the correlation route of quantem's `DirectPtychographyMontage`
 (`reconstruct(deconvolution_kernel="obf", convolution_mode="correlation")`) for the analytic
 probe, one slice and a pure-phase object. quantem stays the offline oracle; nothing here imports it.
 
-OBF's estimate at spatial frequency q is −i·b(q) / √(Gram(q)·W), W the summed bright-field
-intensity. The numerator b(q) = Σ_k c_k*(q) G_k(q) is a double sum over scan positions and
-bright-field pixels. The FFT route transforms each bright-field image over the scan and contracts
-over k afterwards. Here the contraction comes first, frame by frame: c_k*(q) is a product of the
-probe at k and at k ∓ q, so Σ_k c_k*(q) V_R(k) is a cross-correlation over the detector, which a
-few padded detector FFTs give at every q at once. The work per frame therefore does not grow with
-the scan, which is what makes OBF streamable.
+Direct ptychography's estimate at spatial frequency q is −i·b(q) / √(Gram(q)·W), W the summed
+bright-field intensity. The numerator b(q) = Σ_k c_k*(q) G_k(q) is a double sum over scan positions
+and bright-field pixels. The FFT route transforms each bright-field image over the scan and
+contracts over k afterwards. Here the contraction comes first, frame by frame: c_k*(q) is a product
+of the probe at k and at k ∓ q, so Σ_k c_k*(q) V_R(k) is a cross-correlation over the detector,
+which a few padded detector FFTs give at every q at once. The work per frame therefore does not grow
+with the scan, which is what makes direct ptychography streamable.
 
 - The frames land on a canvas aligned with the detector, a whole number m of probe fields of view
   (1/Δk) per axis, so that its lattice is the detector's refined m times. A frame reaches it either
@@ -20,23 +21,26 @@ the scan, which is what makes OBF streamable.
   `index_add_`. One canvas FFT at readout gives the numerator. The window misses the aperture's
   diffraction tails, about 1% of the numerator.
 - A patch holds only the band the output grid can show (its Nyquist box turned into the detector
-  frame, plus `BAND_MARGIN` pixels per field of view), not OBF's whole band, unless
+  frame, plus `BAND_MARGIN` pixels per field of view), not direct ptychography's whole band, unless
   `margin=None` (quantem's `patch_margin`, the same rule). The patches, the detector-side
   correlations, the canvas and the Gram shrink with it. On the binned Gd2O3 scan at x2 that is
   3.8x faster per frame and 0.3% from the whole band. Each patch's spectrum is then cut at its
   edge, which is all the difference.
 - The Gram Σ_k |c_k(q)|² does not depend on the data. Its direct terms are FFT autocorrelations;
   its cross term has no FFT form and is a per-pixel pass inside the probe's support radius. It is
-  built once per geometry, in one call (`ObfSetup.build`) or a unit of device work at a time
-  (`ObfSetup.build_steps`), so that a live callback can spread it over its time budget.
+  built once per geometry, in one call (`DirectPtychoSetup.build`) or a unit of device work at a
+  time (`DirectPtychoSetup.build_steps`), so that a live callback can spread it over its time
+  budget.
 - The readout solves per q, transforms back and reads the detector-aligned image onto the parallax
   output grid, (Ny·U, Nx·U) at the upsampled scan step, through a refine-2 cubic B-spline.
 
 Conventions: the probe is built on parallax's k-grid (the rotation, the column flip and the disk
-centre of `ParallaxGeometry`, χ of `readout.quadratic_aberration_surface`, the abTEM sign: C10 < 0
-is underfocus), so OBF and parallax agree in orientation by construction. In quantem's terms the
-frames are the column-flipped ("canonical") ones, its origin the disk centre after the flip, its
-`rotation_angle` the rotation in degrees and its C10 the `--defocus` value.
+centre of `ParallaxGeometry`, χ of `readout.aberration_surface` with C21, C23 and C30 too, the
+abTEM sign: C10 < 0 is underfocus), so direct ptychography and parallax agree in orientation by
+construction. Its C10 is on the axis: the geometry's, parallax's best quadratic fit, less b·C30
+(`probe_coefficients`). In
+quantem's terms the frames are the column-flipped ("canonical") ones, its origin the disk centre
+after the flip, its `rotation_angle` the rotation in degrees and its C10 the `--defocus` value.
 
 Each bright-field pixel is normalized as quantem does, V = I/m(k) − 1 with m(k) its mean over the
 positions held (`normalize`). The departures from quantem are deliberate and small:
@@ -61,9 +65,9 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from live4d.algorithms.parallax.readout import quadratic_aberration_surface
+from live4d.algorithms.parallax.readout import aberration_surface
 
-__all__ = ["ObfSetup", "bf_offsets", "bright_field_mean", "normalize", "reconstruct_once"]
+__all__ = ["DirectPtychoSetup", "bf_offsets", "bright_field_mean", "normalize", "reconstruct_once"]
 
 #: canvas sub-lattices (fields of view along rows times along columns) up to which a frame is
 #: placed on the whole canvas in Fourier space, exactly; beyond it, as a patch
@@ -249,8 +253,21 @@ def _probe_rows(kx, ky, wavelength, semiangle, angular_sampling, coefs, rotation
     width = np.sqrt((np.cos(phi) * angular_sampling[0] * 1e-3) ** 2
                     + (np.sin(phi) * angular_sampling[1] * 1e-3) ** 2)
     aperture = np.clip((semiangle * 1e-3 - alpha) / width + 0.5, 0.0, 1.0)
-    chi = quadratic_aberration_surface(alpha, phi, wavelength, coefs)
+    chi = aberration_surface(alpha, phi, wavelength, coefs)
     return aperture * np.exp(-1j * chi)
+
+
+def probe_coefficients(geometry) -> dict:
+    """The probe's aberrations (`readout.aberration_surface`): the geometry's, with C10 on the
+    axis. The geometry's C10 is parallax's, the best quadratic fit over the shift fit's groups,
+    which holds b·C30 (`calibration.shift_projection`); without C30 they are the geometry's."""
+    coefs = dict(geometry.aberration_coefs)
+    c30 = float(coefs.get("C30", 0.0))
+    if c30:
+        # imported here: the calibration imports the transfer fit, and so this package
+        from live4d.algorithms.parallax.calibration import shift_projection
+        coefs["C10"] = float(coefs.get("C10", 0.0)) - shift_projection(geometry) * c30
+    return coefs
 
 
 def _support(probe: np.ndarray) -> np.ndarray:
@@ -265,9 +282,9 @@ def _layout(canvas_shape, sampling, fov, reach, rotation, margin=None):
     the requested canvas turned into the detector frame, with room per side for half a field of
     view (lattice) or half a patch, so nothing wraps onto it. `_finish_layout` adds the rest.
 
-    A patch holds OBF's whole band if `margin` is None. Otherwise it holds only the requested
-    canvas's Nyquist box turned into the detector frame and `margin` pixels per field of view
-    beyond it, so the patches and the detector-side correlations shrink, but never fewer pixels
+    A patch holds direct ptychography's whole band if `margin` is None. Otherwise it holds only the
+    requested canvas's Nyquist box turned into the detector frame and `margin` pixels per field of
+    view beyond it, so the patches and the detector-side correlations shrink, but never fewer pixels
     than the requested canvas has (quantem's `patch_margin`)."""
     sampling = np.asarray(sampling, dtype=np.float64)
     band = 4 * reach + 1                      # pixels per field of view holding the whole band
@@ -384,7 +401,7 @@ def _operands_steps(refined: np.ndarray, gpts, sub, grid_shape, lags, device, cd
 
 @dataclass
 class _PatchProducts:
-    """The patch grid's contraction as two matrix products (`ObfSetup._contract`).
+    """The patch grid's contraction as two matrix products (`DirectPtychoSetup._contract`).
 
     Per frame the FFT route forms, for every sub-lattice s, the spectrum Z_s = Â_s* ⊙ F − B̂_s ⊙ G
     over the padded detector grid (F = fft2(V·ψ), G = conj(F) for real V), transforms it back in
@@ -451,7 +468,8 @@ def _gram_steps(refined: np.ndarray, operands: _Operands, offsets: np.ndarray, g
     |ψ|², one FFT pair per sub-lattice. The cross term Σ_k ψ(k − q) ψ(k + q) ψ*(k)² has no FFT
     form; it is evaluated per bright-field pixel where it can be nonzero, |q| within the probe's
     support radius, and |c_k(−q)| = |c_k(q)| halves that. The Gram must be exact on the grid it
-    is used on: it falls steeply at the band's edge, where OBF divides by its square root.
+    is used on: it falls steeply at the band's edge, where direct ptychography divides by its square
+    root.
 
     A generator: it yields after the direct terms, after each block of the cross term's host
     arrays and after each of its batches, and returns the Gram."""
@@ -602,8 +620,8 @@ class _CanvasReader:
 # ── the setup: everything that does not depend on the data ─────────────────────
 
 def geometry_key(geometry) -> tuple:
-    """What an `ObfSetup` depends on: the probe, the bright-field pixels, the rotation and the
-    output grid. Equal keys share a setup (and its Gram)."""
+    """What an `DirectPtychoSetup` depends on: the probe, the bright-field pixels, the rotation and
+    the output grid. Equal keys share a setup (and its Gram)."""
     coefs = geometry.aberration_coefs
     return (tuple(geometry.detector_shape), tuple(geometry.scan_shape),
             tuple(geometry.upsampled_scan_gpts), tuple(round(float(v), 9)
@@ -612,19 +630,21 @@ def geometry_key(geometry) -> tuple:
             tuple(round(float(v), 12) for v in geometry.sampling),
             round(float(coefs.get("C10", 0.0)), 6), round(float(coefs.get("C12", 0.0)), 6),
             round(float(coefs.get("phi12", 0.0)), 9),
+            tuple(round(float(coefs.get(k, 0.0)), 9 if k.startswith("phi") else 6)
+                  for k in ("C21", "phi21", "C23", "phi23", "C30")),
             round(float(geometry.rotation_angle or 0.0), 12),
             np.asarray(geometry.bf_flat_inds).tobytes(), bool(geometry.flip_cols),
             None if geometry.probe_center is None else tuple(geometry.probe_center))
 
 
 @dataclass
-class ObfSetup:
+class DirectPtychoSetup:
     """The probe, the canvas layout, the correlation operands and the Gram for one geometry.
 
     `buffer()` makes an empty numerator; `deposit(buffer, values, pos)` adds frames (normalized
-    bright-field values (B, M), scan positions (B,)); `image(buffer)` reads the OBF image onto
-    the parallax output grid. Deposits are linear in the values and independent of order, so a
-    numerator can be split across buffers and summed (`latest`: deposit new − old)."""
+    bright-field values (B, M), scan positions (B,)); `image(buffer)` reads the direct ptychography
+    image onto the parallax output grid. Deposits are linear in the values and independent of order,
+    so a numerator can be split across buffers and summed (`latest`: deposit new − old)."""
 
     key: tuple
     device: torch.device
@@ -657,16 +677,16 @@ class ObfSetup:
     @classmethod
     def build(cls, geometry, device=None, dtype: torch.dtype | None = None,
               fft_sizes: bool = False, subpixel_center: bool = True,
-              margin: int | None = BAND_MARGIN) -> "ObfSetup":
-        """Everything OBF needs for `geometry` (a `ParallaxGeometry`), on `device`, in `dtype`
-        (float32 by default; float64 for checks off MPS), in one call: `build_steps` run to the
-        end, then synchronized so that `build_s` is the time it took. Takes seconds (the Gram).
-        `subpixel_center` evaluates the probe at each bright-field pixel's true k, from the
+              margin: int | None = BAND_MARGIN) -> "DirectPtychoSetup":
+        """Everything direct ptychography needs for `geometry` (a `ParallaxGeometry`), on `device`,
+        in `dtype` (float32 by default; float64 for checks off MPS), in one call: `build_steps` run
+        to the end, then synchronized so that `build_s` is the time it took. Takes seconds (the
+        Gram). `subpixel_center` evaluates the probe at each bright-field pixel's true k, from the
         unrounded disk centre (`center_fraction`); off, the probe sits on the rounded centre as
         parallax's shifts do. On the Gd2O3 recordings (0.14 and 0.41 px off a pixel) it takes the
-        interior correlation with quantem's own OBF from 0.988 to 0.999. `margin`: a patch holds
-        only the output grid's band and this many pixels per field of view beyond it
-        (`BAND_MARGIN`); None, OBF's whole band (quantem's `patch_margin=None`)."""
+        interior correlation with quantem's own direct ptychography from 0.988 to 0.999. `margin`: a
+        patch holds only the output grid's band and this many pixels per field of view beyond it
+        (`BAND_MARGIN`); None, direct ptychography's whole band (quantem's `patch_margin=None`)."""
         import time
         t0 = time.perf_counter()
         steps = cls.build_steps(geometry, device, dtype, fft_sizes, subpixel_center, margin)
@@ -689,9 +709,9 @@ class ObfSetup:
                     margin: int | None = BAND_MARGIN):
         """`build` a unit of work at a time: a generator that yields between units (blocks of the
         probes' and operands' host arrays, `_HOST_POINTS_PER_STEP` values each, and their uploads;
-        each batch of the Gram's cross term) and returns the `ObfSetup`. Its device work runs on
-        the caller's current stream, unsynchronized but for two scalar reads, so a live callback
-        can advance it within a time budget and use the setup on the same stream."""
+        each batch of the Gram's cross term) and returns the `DirectPtychoSetup`. Its device work
+        runs on the caller's current stream, unsynchronized but for two scalar reads, so a live
+        callback can advance it within a time budget and use the setup on the same stream."""
         import time
         t0 = time.perf_counter()
         device = torch.device(device) if device is not None else torch.device("cpu")
@@ -705,7 +725,7 @@ class ObfSetup:
         wavelength = float(geometry.wavelength)
         angular = dk * wavelength * 1e3                         # mrad/px
         rotation = float(geometry.rotation_angle or 0.0)
-        coefs = dict(geometry.aberration_coefs)
+        coefs = probe_coefficients(geometry)
         shift = center_fraction(geometry) * dk if subpixel_center else np.zeros(2)
 
         def refined(m):                                 # a generator: `yield from` it
@@ -899,8 +919,9 @@ class ObfSetup:
         return torch.where(self._numerator_mask, torch.fft.fft2(canvas), 0)
 
     def image(self, buffer: torch.Tensor, base: torch.Tensor | None = None) -> torch.Tensor:
-        """The OBF phase image, (Ny·U, Nx·U) on the device, zero-mean, optionally multiplied in
-        Fourier space by `base` (the parallax readout's Butterworth / Nyquist filters)."""
+        """The direct ptychography phase image, (Ny·U, Nx·U) on the device, zero-mean, optionally
+        multiplied in Fourier space by `base` (the parallax readout's Butterworth / Nyquist
+        filters)."""
         obj = torch.fft.ifft2(self.numerator(buffer) * self._operator).real
         # the inverse transform divides by the pixel count, so the same coefficients give an
         # image proportional to the pixel area; the requested canvas holds only part of the inner
@@ -911,7 +932,7 @@ class ObfSetup:
             obj = torch.fft.ifft2(torch.fft.fft2(obj) * base).real
         return obj
 
-    def to(self, device) -> "ObfSetup":
+    def to(self, device) -> "DirectPtychoSetup":
         """The same setup on another device."""
         device = torch.device(device)
 
@@ -945,14 +966,14 @@ class ObfSetup:
 
 
 def reconstruct_once(store: torch.Tensor, visits: torch.Tensor, kind: str, geometry, *,
-                     setup: ObfSetup | None = None, subtract_frame_mean: bool = False,
+                     setup: DirectPtychoSetup | None = None, subtract_frame_mean: bool = False,
                      device=None, dtype=None, chunk: int = 4096,
                      base: torch.Tensor | None = None) -> torch.Tensor:
-    """OBF of every position a `latest` store holds (`visits > 0`), in one call: the oracle of
-    the streaming paths, and the offline entry point."""
+    """Direct ptychography of every position a `latest` store holds (`visits > 0`), in one call: the
+    oracle of the streaming paths, and the offline entry point."""
     if setup is None:
-        setup = ObfSetup.build(geometry, device=device if device is not None else store.device,
-                               dtype=dtype)
+        setup = DirectPtychoSetup.build(
+            geometry, device=device if device is not None else store.device, dtype=dtype)
     held = torch.nonzero(visits > 0).squeeze(1).to(store.device)
     mean = bright_field_mean(store, kind, held)
     buffer = setup.buffer()

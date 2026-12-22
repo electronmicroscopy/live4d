@@ -7,7 +7,8 @@ of either implementation's internals:
     across them at each output pixel (quantem's variance / residual loss) is smallest at the
     simulated C10 and rotation — not at the opposite sign, nor a few degrees off;
   • the reconstruction flags the simulator writes, parsed by the runner's own CLI, reproduce the
-    canonical reconstruction for a transposed/reversed detector layout;
+    canonical reconstruction for a transposed/reversed detector layout, and carry C21, C23 and
+    C30 to direct ptychography (C10 as the shifts measure it, C10 + b·C30, for parallax);
   • the .dstream it writes decodes to exactly the .npy it writes; the dose sets the counts.
 """
 
@@ -108,6 +109,38 @@ def test_layout_flags_reproduce_canonical():
         recon[layout] = acc.result()
     ref = recon["rows,cols"]
     np.testing.assert_allclose(recon["cols,-rows"], ref, rtol=0, atol=1e-5 * np.abs(ref).max())
+
+
+@pytest.mark.parametrize("layout", ["rows,cols", "cols,-rows"])
+def test_flags_carry_the_higher_orders(layout):
+    """With C21, C23 and C30, the flags give parallax the shifts' quadratic C10 (C10 + b·C30) and
+    direct ptychography's probe the simulated aberrations, on any detector layout."""
+    import math
+
+    from live4d.algorithms.direct_ptycho.core import probe_coefficients
+    from live4d.algorithms.parallax.config import config_from_args
+    from live4d.parallax.algorithm import ParallaxAlgorithm
+
+    ab = {"C10": -400.0, "C12": 30.0, "phi12": 0.4, "C21": 900.0, "phi21": -1.2, "C23": 500.0,
+          "phi23": 0.7, "C30": 1.2e5}
+    p = SimParams(scan=(16, 16), detector=(96, 80), semiangle=20, angular_sampling=0.6,
+                  aberrations=ab, detector_layout=layout)
+    flags = reconstruct_flags(p, Simulation(p, device="cpu").grid)
+    algo = ParallaxAlgorithm()
+    parser = argparse.ArgumentParser()
+    algo.add_cli_args(parser)
+    cfg = config_from_args(parser.parse_args(algo.preprocess_argv(flags)))
+    geo = preprocess_geometry(cfg.detector_shape, cfg.scan_shape, cfg.scan_sampling, cfg.energy,
+                              cfg.semiangle_cutoff, angular_sampling=cfg.angular_sampling,
+                              aberration_coefs=cfg.aberration_coefs,
+                              rotation_angle=cfg.rotation_angle, probe_center=cfg.probe_center,
+                              flip_cols=cfg.flip_cols)
+    alpha = 20e-3
+    assert 0.3 * alpha**2 * 1.2e5 < geo.aberration_coefs["C10"] - ab["C10"] < 2 / 3 * alpha**2 * 1.2e5
+    probe = probe_coefficients(geo)
+    for key, value in ab.items():
+        assert probe[key] == pytest.approx(value, abs=1e-3 if key == "C10" else 1e-6), key
+    assert math.isclose(cfg.aberration_coefs["phi23"], 0.7, abs_tol=1e-6)
 
 
 def test_written_files_agree(tmp_path):

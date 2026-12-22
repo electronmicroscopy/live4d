@@ -1,4 +1,4 @@
-# Getting started with live parallax and OBF
+# Getting started with live parallax and direct ptychography
 
 This guide takes a new user from a fresh checkout to a live reconstruction at the microscope, and
 a new contributor to a passing test suite. The [guide](GUIDE.md) is the reference for every
@@ -14,7 +14,7 @@ acquired blind:
 3. Record.
 
 The defocus and astigmatism you actually had are known only after offline processing. Live4D
-reconstructs the parallax (tcBF) image, and optionally the optimum bright-field (OBF) image, frame
+reconstructs the parallax (tcBF) image, and optionally the direct ptychography image, frame
 by frame while the scan runs, at the acquisition settings themselves.
 
 ![Blind and guided acquisitions](images/paper_workflow.png)
@@ -58,19 +58,20 @@ second or two, and can either show the fit beside the sliders or apply it.
 
 *From* Streaming direct ptychography *(manuscript in preparation).*
 - **(a)** Frames reach GPU memory, compressed over ZMQ or by RDMA, and are decoded and batched.
-  Each batch updates the virtual BF/ADF images, the parallax deposit and the OBF numerator.
+  Each batch updates the virtual BF/ADF images, the parallax deposit and the direct ptychography
+  numerator.
 - **(b)** Parallax adds each bright-field pixel at its own shift, set by the target aberrations and
   the rotation.
-- **(c)** OBF normalizes the coherent sum by the aperture overlap, in a fixed share of each frame
-  interval.
+- **(c)** direct ptychography normalizes the coherent sum by the aperture overlap, in a fixed share
+  of each frame interval.
 
 In code:
 - **Numerics:** `holoscan_pipeline/python/live4d/algorithms/parallax/` (engine, readout,
-  calibration) and `algorithms/obf/`. These import no Holoscan, so the same code runs live, in
-  the offline replay and in the tests.
+  calibration) and `algorithms/direct_ptycho/`. These import no Holoscan, so the same code runs
+  live, in the offline replay and in the tests.
 - **Holoscan operators:** `live4d/processing.py` holds the scheduling.
-- **Runtime:** `live4d/parallax/` holds the runtime, the viewer and its tuning, OBF's and
-  autotune's trackers, and the tools.
+- **Runtime:** `live4d/parallax/` holds the runtime, the viewer and its tuning, direct
+  ptychography's and autotune's trackers, and the tools.
 
 ## A first run without a microscope
 
@@ -212,7 +213,13 @@ measured angle on that twin, not exactly 0° or 180°.
 - the **descan**: the disk's drift over the scan, which the live reconstruction assumes is
   none (after Lorenzen et al., bioRxiv 2026);
 - the shift fit of C10, C12/φ12, the rotation and the column flip, with bootstrap errors and a
-  check by the variance loss.
+  check by the variance loss. These are the values written to the YAML;
+- **all the aberrations up to C30**, from the direct ptychography transfer: C10, C12, C21 (coma),
+  C23 (threefold astigmatism) and C30, with errors and also as C1, A1, B2, A2 and C3. Parallax
+  corrects C10 and C12 only. When this fit is valid, C21, C23 and C30 are written to the YAML
+  too, with `higher_orders: true`, and direct ptychography corrects them; they also tell you
+  what to correct on the instrument. `--quadratic` skips this fit, for the parallax geometry
+  alone.
 
 **What it writes:**
 - `calibration.yaml`: the `scan:` and `parallax:` blocks;
@@ -231,6 +238,26 @@ on zone axis, does not calibrate. Its virtual bright-field images are not rigidl
 keep the rotation, flip and centre, and set the defocus from the live image. Lattice refinement
 (`--refine-lattice`) is opt-in: on a busy specimen it can lock onto a narrow spike.
 
+**Higher-order aberrations.** The transfer fit has its own verdict, printed with its values:
+- It needs a thin specimen: amorphous carbon, particles on a film, 2D materials. On a thick
+  crystal (SrTiO₃ from about 20 nm) it is mostly not valid.
+- It works best in focus with a step near the probe's Nyquist sampling, and graphene needs that.
+  With a step several times larger, scan at a few hundred Å of defocus: near focus at such a step
+  about half the fits are not valid.
+- On a small field far from focus it is less accurate: the edges of the scan are tapered, and
+  each pixel's image, moved by the defocus, sees them differently (0.2 rad at the aperture's edge
+  over 110 Å at C10 = −1000 Å). Scan a few hundred Å.
+- C12, C21 and C23 are the reliable ones. C10 and C30 depend on the specimen's depth: C10 is on the
+  optical axis (the shift fit's holds part of C30), near the middle of a thin specimen, and on a
+  crystal that of its amorphous layers.
+- A radial distortion of the pattern on the detector looks like C30, and an error in the semiangle
+  or the angular sampling scales every value.
+- Give `--rotation-prior` if you know it. Without it the fit looks at every rotation, which takes
+  longer (about a minute on a CPU).
+- A valid transfer fit also checks the shift fit. If it puts the handedness, the rotation (by more
+  than 3°) or C10 (by more than a quarter and three errors) elsewhere, the calibration is not
+  valid: near focus the shifts can settle on a wrong geometry.
+
 ## The live run
 
 ```bash
@@ -243,20 +270,29 @@ docker run --rm --gpus all --network host --ulimit memlock=-1:-1 --ulimit stack=
 
 With `execute: mode: service` one graph serves every scan until Ctrl-C. The viewer
 (`viewer_port`, e.g. 8050; from another computer use `ssh -L 8050:127.0.0.1:8050 host`) shows
-the phase-flipped parallax image by default, and OBF on request:
+the phase-flipped parallax image by default, and direct ptychography on request:
 
 - **Sliders:** C10, C12 (as two Cartesian components, like stigmators) and the rotation. With
   `accumulate: latest` a change re-renders every frame held at once.
+- **Higher-order sliders** (with `accumulate: latest`, the **higher orders** switch or a value
+  set): C21 and C23 (two components each) and C30 (µm). They correct direct ptychography only
+  and leave the parallax image as it is
+  ([higher-order aberrations](GUIDE.md#higher-order-aberrations)).
 - **The power spectrum:** what to watch while tuning. Astigmatism shows as streaks or elliptical
   rings, a wrong defocus as rings out of place. In focus at the target the rings are round and
   continuous.
-- **OBF:** choose it in the channel list (with `accumulate: latest`). Tick **OBF weights** to
-  build its weights in advance.
+- **Direct ptychography:** choose it in the channel list (with `accumulate: latest`). Tick **direct
+  ptychography weights** to build its weights in advance.
 - **Autotune:**
   - **fit aberrations** fits C10, C12 and the rotation to the frames held every
-    `autotune_every` seconds, and shows the fit ± its error beside each slider.
+    `autotune_every` seconds, and shows the fit ± its error beside each slider. This quadratic
+    fit is the shifts' alone, about 30 ms of work, and starts on the first rows held.
+  - **higher orders** adds C21, C23 and C30, from the direct ptychography transfer of the whole
+    field (about half a second of work a fit). That fit also gives C10, C12 and the rotation
+    where the shifts cannot (in focus).
   - **apply fit** also moves the sliders to a valid fit that moved past its threshold (a
-    quarter depth of field in C10, 0.1° in rotation, 2 Å in C12, or 2σ).
+    quarter depth of field in C10, 0.1° in rotation, 2 Å in C12, 0.2 rad at the aperture's
+    edge in the higher orders, or 2σ).
   - Moving a slider by hand turns **apply fit** off again.
 
 ![Autotune following the microscope's focus](images/autotune_walk.png)
@@ -275,7 +311,8 @@ microscope C10, replayed by daqsim at 40 kHz into Live4D on an A40.*
 - **Measure only.** Turn the microscope until the fit matches the target, as with the image and
   its spectrum, but with a number to aim at.
 - **Follow.** The reconstruction keeps up with whatever the microscope does. Each application
-  restarts OBF's coverage of the frames held, so tune first, then watch OBF.
+  restarts direct ptychography's coverage of the frames held, so tune first, then watch direct
+  ptychography.
 
 **Where it fails:**
 - It measures whatever dominates the low spatial frequencies. On particles on a support film
@@ -289,11 +326,20 @@ microscope C10, replayed by daqsim at 40 kHz into Live4D on an A40.*
 parallax:
   accumulate: latest
   autotune: measure          # off | measure | follow; the viewer's switches change it
-  autotune_params: [c10, c12, rotation]   # what follow may apply
+  higher_orders: false       # true: also fit C21, C23 and C30 (for direct ptychography;
+                             # in focus, a fine step) and show their sliders
+  autotune_params: [c10, c12, rotation, c21, c23, c30]   # what follow may apply, of what
+                                                         # is fitted
   autotune_every: 2.0        # s between fits
   autotune_rows: 0           # 0: the whole field; N: the N newest rows
-  autotune_share: 0.25       # share of the branch's time, like obf_share
+  autotune_share: 0.25       # share of the branch's time, like direct_ptycho_share
 ```
+
+**Corrector reports.** With `corrector_reports: true`, service mode writes each complete scan's
+aberrations to `out/aberrations_scanNNN.json`, in a corrector's notation (C1, A1, B2, A2, C3 ±
+their errors). It adds what to change, without sending anything to the corrector. After a
+baseline and one scan per knob stepped, `tools/corrector response` measures the corrector's
+response, and the reports then give knob changes ([corrector reports](GUIDE.md#corrector-reports)).
 
 ## For shadow-montage users
 
@@ -305,7 +351,7 @@ pixel's shift is exactly one output pixel. Its conventions map onto parallax set
 | synchronization Ns (may be fractional) | `sync: Ns`. It sets `upsampling: Ns` should be around 4-8 and \|C10\| = `scan_sampling` / (Ns · `angular_sampling`·10⁻³), keeping the sign of `defocus`. |
 | count-averaged tiles, no mean removal | `normalize: true`, `dc_correct: false` |
 | tiles at rounded centres | fractional upsampling rounds each position to its pixel, as the montage rounds its tile centres |
-| scatterers dark, both defocus signs | `phase_flip_polarity: bright_field` (OBF is shown with the same sign) |
+| scatterers dark, both defocus signs | `phase_flip_polarity: bright_field` (direct ptychography is shown with the same sign) |
 | overfocus low-q crossover | `phase_flip_keep_amplitude: auto` (q_c = 1/√(4λ\|C10\|)) or a q_c in 1/Å. The montage's own q_bf is its bf diameter over the canvas size |
 | the four orientation cases | the sign of C10 and `flip_cols` (plus any `rotation`) |
 | the bilinear resize of the output | `render_bin: B` averages B×B blocks to improve contrast and fit the display resolution |
@@ -352,8 +398,8 @@ within one shift of the edges.
   scheduling and GPU buffers in the operators (`live4d/processing.py`); lifecycle, viewer, tuning
   and tools in `live4d/parallax/`. [AGENTS.md](../../AGENTS.md) has the rules.
 - **The rules that matter most:**
-  - Tune and step only inside the parallax callbacks, on the runtime stream. OBF and autotune
-    are stepped trackers without threads.
+  - Tune and step only inside the parallax callbacks, on the runtime stream. Direct ptychography and
+    autotune are stepped trackers without threads.
   - Support both image sizes (96² and 192²) and size changes between series.
   - Reject frames that disagree with START.
   - Handle empty and partial batches.

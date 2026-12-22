@@ -13,6 +13,8 @@ area. From the frames alone it measures:
 - the parallax geometry from the shifts of virtual bright-field images: the column flip, the
   scan/detector rotation, C10 and (when significant) C12/φ12, with bootstrap errors and the
   variance-loss check;
+- all the aberrations, C21, C23 and C30 too, from the direct ptychography transfer, which also
+  checks the shifts' geometry (not with `--quadratic`);
 - a verdict: whether the fit can be used, and if not why and what to record instead.
 
 `live4d.algorithms.parallax.calibration` holds the method. Only the energy, the semiangle and the
@@ -121,10 +123,35 @@ def resolve_scan(given, meta: dict) -> tuple[tuple[int, int], str]:
 
 # ── report ─────────────────────────────────────────────────────────────────────
 
+def aberration_lines(ho: dict) -> list[str]:
+    """The aberrations fitted to the transfer, with their errors, in the polar and the corrector's
+    notation (A1 = C12, B2 = C21/3, A2 = C23, C3 = C30)."""
+    if not ho:
+        return ["[calibrate] C21, C23 and C30: not fitted (--quadratic)"]
+
+    def err(*terms):
+        return math.hypot(*(ho["error"][t] for t in terms)) / math.sqrt(len(terms))
+
+    e10, e12, e21, e23, e30 = (err(*t) for t in (("c10",), ("c12a", "c12b"), ("c21a", "c21b"),
+                                                 ("c23a", "c23b"), ("c30",)))
+    lines = [
+        f"[calibrate] all aberrations, from the direct ptychography transfer (parallax corrects "
+        f"C10 and C12 only): C10 {ho['c10']:.1f} ± {e10:.1f} Å on the axis, C12 {ho['c12']:.1f} ± "
+        f"{e12:.1f} Å at {ho['phi12_deg']:.0f}°, C21 {ho['c21']:.0f} ± {e21:.0f} Å at "
+        f"{ho['phi21_deg']:.0f}°, C23 {ho['c23']:.0f} ± {e23:.0f} Å at {ho['phi23_deg']:.0f}°, "
+        f"C30 {ho['c30'] / 1e4:.2f} ± {e30 / 1e4:.2f} µm, rotation {ho['rotation_deg']:.2f}°",
+        f"[calibrate]   as a corrector names them: C1 {ho['c10']:.1f} Å, A1 {ho['c12']:.1f} Å, "
+        f"B2 {ho['c21'] / 3:.0f} Å, A2 {ho['c23']:.0f} Å, C3 {ho['c30'] / 1e4:.2f} µm (a radial "
+        f"distortion of the pattern on the detector looks like C3); the model explains "
+        f"{100 * ho['explained']:.0f}% of the signal above shot noise"]
+    if not ho["valid"]:
+        lines.append("[calibrate]   NOT VALID: " + "; ".join(ho["reasons"]))
+    return lines
+
+
 def report(cal: Calibration) -> list[str]:
     d, g, ho, sig = cal.disk, cal.geometry, cal.higher_orders, cal.sigma
     radius_mrad = d.radius * cal.angular_sampling
-    edge_c30 = abs(ho["c30"]) * (cal.semiangle * 1e-3) ** 3              # Å at the disk edge
     if cal.angular_sampling_derived:
         sampling = (f"angular sampling {cal.angular_sampling:.4f} mrad/px derived from the "
                     f"nominal semiangle {cal.semiangle:g} mrad")
@@ -163,21 +190,17 @@ def report(cal: Calibration) -> list[str]:
         f"{cal.depth_of_field:.0f} Å)",
         f"[calibrate] the twin (C10 {-g['c10']:.1f} Å, rotation "
         f"{_wrap_deg(g['rotation_deg'] + 180):.2f}°) gives the same shifts",
-        f"[calibrate] beyond quadratic (diagnostic; parallax corrects quadratic aberrations "
-        f"only): with C30 {ho['c30'] / 1e4:.2f} ± {sig.get('c30', 0) / 1e4:.2f} µm "
-        f"({edge_c30 / cal.scan_sampling:.2f} scan px of shift at {cal.semiangle:g} mrad), C21 "
-        f"{ho['c21']:.0f} Å at {ho['phi21_deg']:.0f}°, C23 {ho['c23']:.0f} Å at "
-        f"{ho['phi23_deg']:.0f}° and C10 {ho['c10']:.1f} Å the rms residual drops to "
-        f"{cal.higher_order_rms_px:.3f} px (probe aberrations, or radial distortion of the "
-        f"pattern on the detector)",
+        *aberration_lines(ho),
     ]
     if cal.loss:
         lo = cal.loss
+        higher = lo.get("with_higher_orders")
         lines.append(
             f"[calibrate] variance loss of the groups: geometry {lo['geometry']:.4f}, no shifts "
-            f"{lo['no_shift']:.4f}, other handedness at best {lo['best_other_handedness']:.4f}, "
-            f"with the higher orders {lo['with_higher_orders']:.4f}; minimum along C10 at "
-            f"{lo['best_c10']:.0f} Å, along θ at {lo['best_rotation']:.2f}°")
+            f"{lo['no_shift']:.4f}, other handedness at best {lo['best_other_handedness']:.4f}"
+            + (f", with the higher orders {higher:.4f}" if higher is not None else "")
+            + f"; minimum along C10 at {lo['best_c10']:.0f} Å, along θ at "
+              f"{lo['best_rotation']:.2f}°")
     if cal.refine:
         rf = cal.refine
         where = (f"C10 {rf['best_c10']:.0f} Å, {rf['gain']:.2f}× the lattice prominence at the "
@@ -251,8 +274,9 @@ def plot(cal: Calibration, path: Path) -> None:
                   label="measured")
     al = np.linspace(0, cal.semiangle, 50)
     ax[0, 3].axhline(g["c10"], color="tab:blue", ls="--", label="geometry C10")
-    ax[0, 3].plot(al, ho["c10"] + ho["c30"] * (al * 1e-3) ** 2, color="tab:orange",
-                  label="C10 + C30 α² (diagnostic)")
+    if ho:
+        ax[0, 3].plot(al, ho["c10"] + ho["c30"] * (al * 1e-3) ** 2, color="tab:orange",
+                      label="C10 + C30 α² (transfer fit)")
     ax[0, 3].set_xlabel("tilt α (mrad)")
     ax[0, 3].set_ylabel("s·α / α² (Å)")
     ax[0, 3].legend()
@@ -318,8 +342,9 @@ def plot(cal: Calibration, path: Path) -> None:
     ax[1, 4].set_axis_off()
     fig.suptitle(f"C10 {g['c10']:.0f} Å (shift fit; settings' defocus {cal.c10:.0f} Å), "
                  f"θ {g['rotation_deg']:.2f}°, "
-                 f"{'flipped' if g['flip_cols'] else 'unflipped'} columns, C12 {g['c12']:.0f} Å  "
-                 f"|  diagnostic: C30 {ho['c30'] / 1e4:.2f} µm")
+                 f"{'flipped' if g['flip_cols'] else 'unflipped'} columns, C12 {g['c12']:.0f} Å"
+                 + (f"  |  C21 {ho['c21']:.0f} Å, C23 {ho['c23']:.0f} Å, C30 "
+                    f"{ho['c30'] / 1e4:.2f} µm" if ho else "  |  quadratic only"))
     fig.tight_layout()
     fig.savefig(path, dpi=100)
     plt.close(fig)
@@ -345,7 +370,15 @@ def _yaml_header(cal: Calibration, recording: Path) -> str:
               f"{g['rotation_deg']:.3f} ± {sig.get('rotation_deg', 0):.3f} deg, C12 "
               f"{g['c12']:.1f} ± {sig.get('c12', 0):.1f} A at {g['phi12_deg']:.1f} deg, rms "
               f"{cal.shift_rms_px:.3f} scan px.",
+              *(x.removeprefix("[calibrate]").strip() for x in aberration_lines(cal.higher_orders)),
               "defocus/c12/phi12 are targets: tune the microscope to them with the live image.",
+              ("c21/phi21/c23/phi23/c30, from the transfer fit, are corrected by direct "
+               "ptychography only; defocus stays the shifts' quadratic fit, which holds b*C30. "
+               "higher_orders: the live viewer shows them and autotune goes on fitting them."
+               if cal.higher_settings() else
+               "c21/c23/c30 are not written: "
+               + ("the transfer fit is not valid." if cal.higher_orders else
+                  "not fitted (--quadratic).")),
               "rotation, flip_cols and center hold for this camera length, binning and scan "
               "rotation."]
     return "".join(f"# {x}\n" for x in lines)
@@ -437,6 +470,11 @@ def add_calibration_args(p: argparse.ArgumentParser) -> None:
     fit.add_argument("--descan-block", type=int, default=None, metavar="N",
                      help="Scan positions per block edge for the descan map (default: 1/16 of "
                           "the scan).")
+    fit.add_argument("--quadratic", action="store_true",
+                     help="Fit the parallax geometry alone (C10, C12/phi12, the rotation and the "
+                          "flip, from the shifts), without the transfer fit of all the "
+                          "aberrations, which also checks it near focus. C21, C23 and C30 are "
+                          "then not written.")
     fit.add_argument("--refine-lattice", action="store_true",
                      help="Also refine C10 on the lattice beyond the scan's Nyquist frequency "
                           "(opt-in: on a dynamical or busy specimen it can lock onto a narrow "
@@ -499,6 +537,7 @@ def run(recording: Path, args: argparse.Namespace, out: Path, log=print) -> Cali
                     refine=args.refine_lattice,
                     refine_band=tuple(args.refine_band) if args.refine_band else None,
                     refine_span=args.refine_span, descan_block=args.descan_block,
+                    transfer=not getattr(args, "quadratic", False),
                     device=_device(args.device), log=log)
     for line in report(cal):
         log(line)

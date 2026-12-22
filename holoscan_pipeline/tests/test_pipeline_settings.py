@@ -120,21 +120,75 @@ def test_parallax_optional_and_requires_explicit_physics():
     dict(scan_sampling=0), dict(accumulate="bad"), dict(upsampling=True),
     dict(viewer_port=70000), dict(center=[1]), dict(unrecognized=2),
     dict(pass_average=.3), dict(save_passes=True), dict(enabled=1),
-    dict(compute_obf=True), dict(precompute_obf_weights=True, accumulate="swap"),
-    dict(compute_obf=1, accumulate="latest"), dict(obf_share=0, accumulate="latest"),
-    dict(obf_share=1.5, accumulate="latest"), dict(obf_share=float("nan"), accumulate="latest")])
+    dict(compute_direct_ptycho=True), dict(precompute_direct_ptycho_weights=True, accumulate="swap"),
+    dict(compute_direct_ptycho=1, accumulate="latest"),
+    dict(direct_ptycho_share=0, accumulate="latest"),
+    dict(direct_ptycho_share=1.5, accumulate="latest"),
+    dict(direct_ptycho_share=float("nan"), accumulate="latest"),
+    dict(compute_obf=True), dict(obf_share=0.3, direct_ptycho_share=0.3, accumulate="latest"),
+    dict(c21=float("nan")), dict(phi23="10"), dict(c30=float("inf")),
+    dict(autotune_params=["c10", "c40"]), dict(autotune_params=[]), dict(higher_orders=1),
+    dict(higher_orders="yes"), dict(corrector_reports=True), dict(corrector_reports="yes",
+                                                                 accumulate="latest"),
+    dict(corrector_response="response.json", accumulate="latest"),
+    dict(corrector_reports=True, corrector_response=1, accumulate="latest")])
 def test_parallax_rejects_invalid_settings(bad):
     with pytest.raises(ValueError):
         PipelineConfig(parallax=dict(PARALLAX_PHYSICS, **bad))
 
 
-def test_parallax_obf_settings():
+def test_parallax_direct_ptycho_settings():
     defaults = PipelineConfig(parallax=dict(enabled=True, **PARALLAX_PHYSICS)).parallax
-    assert not defaults["compute_obf"] and not defaults["precompute_obf_weights"]
-    config = PipelineConfig(parallax=dict(enabled=True, accumulate="latest", compute_obf=True,
-                                          precompute_obf_weights=True, obf_share=0.25,
-                                          **PARALLAX_PHYSICS))
-    assert config.parallax["compute_obf"] and config.parallax["obf_share"] == 0.25
+    assert not defaults["compute_direct_ptycho"]
+    assert not defaults["precompute_direct_ptycho_weights"]
+    config = PipelineConfig(parallax=dict(
+        enabled=True, accumulate="latest", compute_direct_ptycho=True,
+        precompute_direct_ptycho_weights=True, direct_ptycho_share=0.25, **PARALLAX_PHYSICS))
+    assert config.parallax["compute_direct_ptycho"]
+    assert config.parallax["direct_ptycho_share"] == 0.25
+
+
+def test_parallax_higher_order_settings():
+    """C21, C23 and C30 (Å, the angles in degrees), direct ptychography's alone. By default the
+    fit is quadratic (`higher_orders` off) and follow applies whatever is fitted."""
+    defaults = PipelineConfig(parallax=dict(enabled=True, **PARALLAX_PHYSICS)).parallax
+    assert all(defaults[key] is None for key in ("c21", "phi21", "c23", "phi23", "c30"))
+    assert defaults["higher_orders"] is False
+    assert tuple(defaults["autotune_params"]) == ("c10", "c12", "rotation", "c21", "c23", "c30")
+    config = PipelineConfig(parallax=dict(
+        enabled=True, accumulate="latest", c21=700, phi21=-30.5, c23=350.0, phi23=12, c30=6.5e4,
+        higher_orders=True, autotune="follow", autotune_params=["c10", "c21"],
+        **PARALLAX_PHYSICS)).parallax
+    assert config["c21"] == 700 and config["phi23"] == 12 and config["c30"] == 6.5e4
+    assert config["higher_orders"] and list(config["autotune_params"]) == ["c10", "c21"]
+
+
+def test_parallax_corrector_report_settings():
+    """Off by default; with accumulate latest, and a response only with the reports."""
+    defaults = PipelineConfig(parallax=dict(enabled=True, **PARALLAX_PHYSICS)).parallax
+    assert defaults["corrector_reports"] is False and defaults["corrector_response"] == ""
+    config = PipelineConfig(parallax=dict(
+        enabled=True, accumulate="latest", corrector_reports=True,
+        corrector_response="session/response.json", **PARALLAX_PHYSICS)).parallax
+    assert config["corrector_reports"] and config["corrector_response"] == "session/response.json"
+
+
+def test_the_old_obf_names_still_load_with_a_message(capsys):
+    """Session configs and commands from before the rename keep working: the settings and flags
+    `compute_obf`, `precompute_obf_weights` and `obf_share` become the `direct_ptycho` ones."""
+    from live4d.parallax.settings import rename_flags
+    new = dict(compute_direct_ptycho=True, precompute_direct_ptycho_weights=True,
+               direct_ptycho_share=0.25)
+    base = dict(enabled=True, accumulate="latest", **PARALLAX_PHYSICS)
+    expected = PipelineConfig(parallax=base | new).parallax
+    assert capsys.readouterr().out == ""
+    old = dict(compute_obf=True, precompute_obf_weights=True, obf_share=0.25)
+    assert PipelineConfig(parallax=base | old).parallax == expected
+    assert capsys.readouterr().out.count("deprecated") == 3
+    argv = ["--compute-obf", "--obf-share", "0.25", "--precompute-obf-weights", "--c12=3"]
+    assert rename_flags(argv) == ["--compute-direct-ptycho", "--direct-ptycho-share", "0.25",
+                                  "--precompute-direct-ptycho-weights", "--c12=3"]
+    assert rename_flags(["--obf-share=0.3"]) == ["--direct-ptycho-share=0.3"]
 
 
 def test_frame_average_and_parallax_viewers_reject_port_conflict():

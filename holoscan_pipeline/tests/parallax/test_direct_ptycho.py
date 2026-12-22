@@ -1,4 +1,5 @@
-"""Tests for live OBF (`live4d.algorithms.obf`, `live4d.parallax.obf`).
+"""Tests for live direct ptychography (`live4d.algorithms.direct_ptycho`,
+`live4d.parallax.direct_ptycho`).
 
 The port itself is checked against quantem offline, on identical inputs, to 2e-6 relative on the
 Gd2O3 recordings (EM_Realtime_Processing, `sessions/2026-10-20_Gd2O3/analysis/obf_vs_quantem.py`).
@@ -13,6 +14,8 @@ weak phase object:
   • the tracker, stepped after batches with revisits and out of order, ends exactly on
     `reconstruct_once` of the final store; a retune rebuilds it; off and on again; a slow build is
     spread over steps that each keep to their budget;
+  • the probe takes C10 on the axis (parallax's C10 − b·C30), and C21, C23 and C30 in the geometry
+    undo them: as close to the truth as without them, in focus and defocused;
   • a simulated weak phase object comes out with the right sign and closer to the truth than the
     phase-flipped parallax image, on both placements (lattice and patch).
 """
@@ -29,8 +32,8 @@ import numpy as np
 import pytest
 import torch
 
-from live4d.algorithms.obf.core import (
-    ObfSetup,
+from live4d.algorithms.direct_ptycho.core import (
+    DirectPtychoSetup,
     bf_offsets,
     center_fraction,
     normalize,
@@ -39,20 +42,21 @@ from live4d.algorithms.obf.core import (
 from live4d.algorithms.parallax.engine import ParallaxAccumulator, preprocess_geometry
 from live4d.algorithms.parallax.readout import fourier_filters
 from live4d.parallax.ingest.sink import ACC_LOCK
-from live4d.parallax.obf import _SETUPS, ObfTracker
+from live4d.parallax.direct_ptycho import _SETUPS, DirectPtychoTracker
 
 REPO = Path(__file__).resolve().parents[2] / "python/live4d/parallax"
 
-DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])   # OBF does not run on mps
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])   # the tracker refuses mps
 
 _SCAN = (12, 10)
 _NPOS = _SCAN[0] * _SCAN[1]
 
 
-def _geometry(c10=-1.5e4, rotation=-15.0, upsampling=2, center=(16.3, 15.6), flip=True, scan=_SCAN):
+def _geometry(c10=-1.5e4, rotation=-15.0, upsampling=2, center=(16.3, 15.6), flip=True, scan=_SCAN,
+              **higher):
     return preprocess_geometry(
         (32, 32), scan, (256 / 12, 256 / 12), 300e3, 4.0, (0.307617, 0.307617),
-        aberration_coefs={"C10": c10, "C12": 300.0, "phi12": 0.4},
+        aberration_coefs={"C10": c10, "C12": 300.0, "phi12": 0.4, **higher},
         rotation_angle=math.radians(rotation), upsampling_factor=upsampling,
         probe_center=center, flip_cols=flip)
 
@@ -100,8 +104,8 @@ def test_bf_offsets_invert_the_placement(flip):
 
 def test_the_setup_built_a_unit_at_a_time_is_the_setup_built_at_once():
     geo = _geometry()
-    whole = ObfSetup.build(geo, device="cpu", dtype=torch.float64)
-    steps, units = ObfSetup.build_steps(geo, device="cpu", dtype=torch.float64), 0
+    whole = DirectPtychoSetup.build(geo, device="cpu", dtype=torch.float64)
+    steps, units = DirectPtychoSetup.build_steps(geo, device="cpu", dtype=torch.float64), 0
     while True:
         try:
             next(steps)
@@ -121,10 +125,10 @@ def test_the_patch_products_are_the_fft_route(device, upsampling):
     """The patch grid's contraction as two matrix products equals the route it replaces, written
     out here: per sub-lattice the spectra Â_s* ⊙ F − B̂_s ⊙ reflect(fft2(V·ψ*)), inverse FFTs over
     the padded detector grid, and the lags the patch grid keeps."""
-    from live4d.algorithms.obf.core import _reflect
+    from live4d.algorithms.direct_ptycho.core import _reflect
 
     geo = _geometry(upsampling=upsampling)
-    setup = ObfSetup.build(geo, device=device, dtype=_dtype(device))
+    setup = DirectPtychoSetup.build(geo, device=device, dtype=_dtype(device))
     assert setup.placement == "patch" and setup._products is not None
     rng = np.random.default_rng(4)
     values = torch.as_tensor(rng.standard_normal((37, geo.n_bf))).to(setup.rdtype).to(device)
@@ -146,7 +150,7 @@ def test_the_patch_products_are_the_fft_route(device, upsampling):
 @pytest.mark.parametrize("device", DEVICES)
 def test_deposit_is_linear_and_order_free(device):
     geo = _geometry()
-    setup = ObfSetup.build(geo, device=device, dtype=_dtype(device))
+    setup = DirectPtychoSetup.build(geo, device=device, dtype=_dtype(device))
     rng = np.random.default_rng(1)
     values = torch.as_tensor(rng.standard_normal((_NPOS, geo.n_bf))).to(setup.rdtype).to(device)
     pos = torch.arange(_NPOS, device=device)
@@ -167,12 +171,12 @@ def test_deposit_is_linear_and_order_free(device):
 def test_a_sub_batch_padded_with_zero_frames_deposits_the_same(device):
     """Deposits pad each sub-batch to a power of two with zero frames (few FFT sizes, few cuFFT
     plans): 3, 5 and 7 frames at once deposit what they deposit one at a time."""
-    from live4d.algorithms.obf.core import _sub_batch
+    from live4d.algorithms.direct_ptycho.core import _sub_batch
 
     assert [_sub_batch(n, 655) for n in (0, 1, 3, 5, 8, 300, 600, 655)] == \
         [0, 1, 4, 8, 8, 512, 655, 655]
     geo = _geometry()
-    setup = ObfSetup.build(geo, device=device, dtype=_dtype(device))
+    setup = DirectPtychoSetup.build(geo, device=device, dtype=_dtype(device))
     rng = np.random.default_rng(3)
     values = torch.as_tensor(rng.standard_normal((7, geo.n_bf))).to(setup.rdtype).to(device)
     pos = torch.as_tensor(rng.choice(_NPOS, 7, replace=False), device=device)
@@ -187,7 +191,7 @@ def test_a_sub_batch_padded_with_zero_frames_deposits_the_same(device):
 @pytest.mark.parametrize("device", DEVICES)
 def test_latest_replacements_are_the_frames_held(device):
     geo = _geometry()
-    setup = ObfSetup.build(geo, device=device, dtype=_dtype(device))
+    setup = DirectPtychoSetup.build(geo, device=device, dtype=_dtype(device))
     rdtype = setup.rdtype
     first = torch.as_tensor(_frames(_NPOS, 0).reshape(_NPOS, -1)[:, geo.bf_flat_inds]).to(rdtype)
     second = torch.as_tensor(_frames(_NPOS, 1).reshape(_NPOS, -1)[:, geo.bf_flat_inds]).to(rdtype)
@@ -210,8 +214,8 @@ def test_latest_replacements_are_the_frames_held(device):
 # ── the tracker ────────────────────────────────────────────────────────────────
 
 def _feed(acc, passes, seed=0, batch=32, shuffle=True, budget=0.002):
-    """Passes of frames in batches, under ACC_LOCK, each followed by an OBF step as the sink
-    does; ids out of order within a pass when `shuffle`."""
+    """Passes of frames in batches, under ACC_LOCK, each followed by a direct ptychography step as
+    the sink does; ids out of order within a pass when `shuffle`."""
     rng = np.random.default_rng(seed)
     for p in range(passes):
         ids = rng.permutation(_NPOS) if shuffle else np.arange(_NPOS)
@@ -220,8 +224,8 @@ def _feed(acc, passes, seed=0, batch=32, shuffle=True, budget=0.002):
             sel = ids[lo:lo + batch]
             with ACC_LOCK:
                 acc.process(frames[sel], sel + p * _NPOS)
-                if acc.obf is not None:
-                    acc.obf.step(budget)
+                if acc.direct_ptycho is not None:
+                    acc.direct_ptycho.step(budget)
 
 
 def _expected(acc, geo):
@@ -246,7 +250,7 @@ def _step_until(tracker, cond, budget=0.05, timeout=60.0):
 def test_tracker_ends_on_the_frames_held(device):
     geo = _geometry()
     acc = ParallaxAccumulator(geo, device=device, accumulate="latest", wrap_ids=True)
-    tracker = ObfTracker(acc, live_every=0.02)
+    tracker = DirectPtychoTracker(acc, live_every=0.02)
     try:
         _feed(acc, passes=1)
         with ACC_LOCK:                         # a partial second pass: some positions replaced
@@ -256,10 +260,11 @@ def test_tracker_ends_on_the_frames_held(device):
         assert _rel(image, _expected(acc, geo)) < 1e-4
         with ACC_LOCK:
             stack, names, meta = acc.snapshot()
-        assert names[-1] == "obf" and stack.shape == (len(names), *geo.upsampled_scan_gpts)
-        assert meta["obf_state"] == "live" and meta["obf_coverage"] == 1.0
+        assert names[-1] == "direct_ptycho"
+        assert stack.shape == (len(names), *geo.upsampled_scan_gpts)
+        assert meta["direct_ptycho_state"] == "live" and meta["direct_ptycho_coverage"] == 1.0
         with ACC_LOCK:
-            assert "obf" in acc.images()
+            assert "direct_ptycho" in acc.images()
     finally:
         acc.close()
 
@@ -270,7 +275,7 @@ def test_steps_alone_cover_the_frames_held():
     geo = _geometry()
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
     _feed(acc, passes=1)
-    tracker = ObfTracker(acc, live_every=0.0)
+    tracker = DirectPtychoTracker(acc, live_every=0.0)
     try:
         assert _step_until(tracker, lambda: tracker.state == "live", budget=0.005)
         assert tracker.coverage == 1.0
@@ -283,7 +288,7 @@ def test_tracker_starts_on_a_store_that_is_already_full():
     geo = _geometry()
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
     _feed(acc, passes=2, shuffle=False)
-    tracker = ObfTracker(acc, live_every=0.02)
+    tracker = DirectPtychoTracker(acc, live_every=0.02)
     try:
         assert tracker._held.all() and tracker._max_id == 2 * _NPOS - 1
         with ACC_LOCK:
@@ -295,7 +300,7 @@ def test_tracker_starts_on_a_store_that_is_already_full():
 def test_tracker_follows_a_retune_and_can_be_switched_off():
     geo = _geometry()
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
-    tracker = ObfTracker(acc, live_every=0.02)
+    tracker = DirectPtychoTracker(acc, live_every=0.02)
     try:
         _feed(acc, passes=1)
         with ACC_LOCK:
@@ -314,7 +319,7 @@ def test_tracker_follows_a_retune_and_can_be_switched_off():
             tracker.step(0.002)
             _, names, meta = acc.snapshot()
         assert tracker.state == "off" and tracker._shadow is None
-        assert "obf" not in names and meta["obf_state"] == "off"
+        assert "direct_ptycho" not in names and meta["direct_ptycho_state"] == "off"
         with ACC_LOCK:
             tracker.set_enabled(True)                 # the store is swept again from the start
             assert _rel(tracker.finalize(timeout_s=60), _expected(acc, retuned)) < 1e-4
@@ -322,10 +327,38 @@ def test_tracker_follows_a_retune_and_can_be_switched_off():
         acc.close()
 
 
-def test_the_channel_is_obf_where_covered_and_the_phase_flipped_stand_in_elsewhere():
+def test_tracker_follows_the_higher_orders_alone():
+    """C21, C23 and C30 alone: parallax keeps its image, and direct ptychography rebuilds its
+    weights and ends on the frames held with the new probe."""
+    from live4d.algorithms.direct_ptycho.aberrations import _edge_phase
+
+    edge = _edge_phase(4.0, 300e3)
     geo = _geometry()
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
-    tracker = ObfTracker(acc, enabled=False)
+    tracker = DirectPtychoTracker(acc, live_every=0.02)
+    try:
+        _feed(acc, passes=1)
+        with ACC_LOCK:
+            before = tracker.finalize(timeout_s=60)
+            parallax = acc.result().copy()
+        retuned = _geometry(C21=1 / edge["c21a"], phi21=0.4, C23=1 / edge["c23a"], C30=1 / edge["c30"])
+        with ACC_LOCK:
+            assert "parallax unchanged" in acc.set_geometry(retuned)
+            tracker.step(0.002)
+        assert tracker.weights_state() == "building" or tracker.state == "filling"
+        with ACC_LOCK:
+            after = tracker.finalize(timeout_s=60)
+            np.testing.assert_array_equal(acc.result(), parallax)
+        assert _rel(after, _expected(acc, retuned)) < 1e-4
+        assert _rel(after, before) > 0.05
+    finally:
+        acc.close()
+
+
+def test_the_channel_is_direct_ptycho_where_covered_and_the_phase_flipped_stand_in_elsewhere():
+    geo = _geometry()
+    acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
+    tracker = DirectPtychoTracker(acc, enabled=False)
     try:
         rng = np.random.default_rng(3)
         ny, nx = geo.upsampled_scan_gpts
@@ -341,16 +374,16 @@ def test_the_channel_is_obf_where_covered_and_the_phase_flipped_stand_in_elsewhe
         scale = image[done].std() / standin[done].std()
         expected = scale * (standin - standin[done].mean()) + image[done].mean()
         np.testing.assert_allclose(out[~done], expected[~done], rtol=1e-4, atol=1e-6)
-        tracker.done_np = None                                   # every frame covered: OBF alone
+        tracker.done_np = None                       # every frame covered: no stand-in
         np.testing.assert_array_equal(tracker.compose(standin)[0], image)
     finally:
         acc.close()
 
 
-def test_an_output_row_shows_obf_once_the_frames_within_the_probe_are_covered():
+def test_an_output_row_shows_direct_ptycho_once_the_frames_within_the_probe_are_covered():
     geo = _geometry()                                         # ×2, 12 x 10 scan
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
-    tracker = ObfTracker(acc, enabled=False)
+    tracker = DirectPtychoTracker(acc, enabled=False)
     try:
         u = geo.upsampling_factor
         reach = int(np.ceil(np.hypot(*np.asarray(geo.shifts, float).T).max() / u)) + 2
@@ -369,7 +402,7 @@ def test_a_slow_build_is_spread_over_steps_within_their_budget():
     unit_s = 0.02
 
     def slow(*args, **kwargs):
-        steps = ObfSetup.build_steps(*args, **kwargs)
+        steps = DirectPtychoSetup.build_steps(*args, **kwargs)
         while True:
             try:
                 next(steps)
@@ -380,7 +413,7 @@ def test_a_slow_build_is_spread_over_steps_within_their_budget():
 
     geo = _geometry()
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
-    tracker = ObfTracker(acc, live_every=0.02, builder=slow)
+    tracker = DirectPtychoTracker(acc, live_every=0.02, builder=slow)
     try:
         frames = _frames(_NPOS)
         worst, total, steps = 0.0, 0.0, 0
@@ -402,11 +435,12 @@ def test_a_slow_build_is_spread_over_steps_within_their_budget():
 def test_the_build_s_host_work_comes_in_small_pieces(monkeypatch):
     """The probes', the operands' and the cross term's host arrays are made a block at a time:
     smaller blocks give more units and the same setup."""
-    from live4d.algorithms.obf import core
+    from live4d.algorithms.direct_ptycho import core
 
     def build(points):
         monkeypatch.setattr(core, "_HOST_POINTS_PER_STEP", points)
-        steps, units = ObfSetup.build_steps(_geometry(), device="cpu", dtype=torch.float64), 0
+        steps = DirectPtychoSetup.build_steps(_geometry(), device="cpu", dtype=torch.float64)
+        units = 0
         while True:
             try:
                 next(steps)
@@ -421,73 +455,79 @@ def test_the_build_s_host_work_comes_in_small_pieces(monkeypatch):
         torch.testing.assert_close(getattr(fine, name), getattr(whole, name), rtol=1e-14, atol=0)
 
 
-def test_obf_yields_to_a_busy_branch():
-    """OBF's budget is zero while the branch is behind, on the batch that publishes a snapshot and
-    at a zero scale; its share halves while the branch's batches take most of their intervals,
-    down to zero, and grows back once they don't; the shares are saved up into steps."""
-    from live4d.parallax.ingest.sink import LOAD_WINDOW_S, OBF_STEP_S, BatchSink
+def test_direct_ptycho_yields_to_a_busy_branch():
+    """Direct ptychography's budget is zero while the branch is behind, on the batch that publishes
+    a snapshot and at a zero scale; its share halves while the branch's batches take most of their
+    intervals, down to zero, and grows back once they don't; the shares are saved up into steps."""
+    from live4d.parallax.ingest.sink import DIRECT_PTYCHO_STEP_S, LOAD_WINDOW_S, BatchSink
 
     acc = ParallaxAccumulator(_geometry(), device="cpu", accumulate="latest", wrap_ids=True)
-    tracker = ObfTracker(acc, live_every=0.02)
-    sink = BatchSink(acc, obf_share=0.4)
+    tracker = DirectPtychoTracker(acc, live_every=0.02)
+    sink = BatchSink(acc, direct_ptycho_share=0.4)
     steps = []
     tracker.step = lambda budget: steps.append(budget) or False
     try:
-        assert sink._obf_budget(0.01, 0.0, False) == pytest.approx(0.004)
-        assert sink._obf_budget(0.01, 0.02, False) == 0               # behind
-        assert sink._obf_budget(0.01, 0.0, True) == 0                 # publishing
+        assert sink._direct_ptycho_budget(0.01, 0.0, False) == pytest.approx(0.004)
+        assert sink._direct_ptycho_budget(0.01, 0.02, False) == 0               # behind
+        assert sink._direct_ptycho_budget(0.01, 0.0, True) == 0                 # publishing
         windows = int(math.ceil(LOAD_WINDOW_S / 0.01))
         scales = []
         for _ in range(6):                                            # 90% busy
             for _ in range(windows):
                 sink._pace_load(0.009, 0.01)
-            scales.append(sink.obf_scale)
+            scales.append(sink.direct_ptycho_scale)
         assert scales[:4] == [0.5, 0.25, 0.125, 0.0625] and scales[-1] == 0
         frames = _frames(30)
         sink.feed(frames, np.arange(30), interval_s=0.01, queued_s=0.0)
-        assert steps == [] and tracker.share_scale == 0               # no OBF at all
+        assert steps == [] and tracker.share_scale == 0               # not stepped at all
         for _ in range(30):                                           # 10% busy
             for _ in range(windows):
                 sink._pace_load(0.001, 0.01)
-        assert sink.obf_scale == 1
+        assert sink.direct_ptycho_scale == 1
         sink.feed(frames, np.arange(30, 60), interval_s=0.01, queued_s=0.0)
         assert steps == []                                            # 4 ms saved up
         sink.feed(frames, np.arange(60, 90), interval_s=0.01, queued_s=0.0)
-        assert steps == [pytest.approx(0.008)] and 0.008 >= OBF_STEP_S
+        assert steps == [pytest.approx(0.008)] and 0.008 >= DIRECT_PTYCHO_STEP_S
     finally:
         acc.close()
 
 
-def test_a_continuous_run_saves_obf_between_series_without_waiting(tmp_path):
-    """Between the series of a continuous run (a tag) the latest OBF image is saved as it is."""
+def test_a_continuous_run_saves_direct_ptycho_between_series_without_waiting(tmp_path):
+    """Between the series of a continuous run (a tag) the latest direct ptychography image is saved
+    as it is."""
     from live4d.parallax.algorithm import ParallaxAlgorithm
 
     acc = ParallaxAccumulator(_geometry(), device="cpu", accumulate="latest", wrap_ids=True)
-    tracker = ObfTracker(acc, live_every=0.02)
+    tracker = DirectPtychoTracker(acc, live_every=0.02)
     try:
         _feed(acc, passes=1)
         with ACC_LOCK:
             tracker.finalize(timeout_s=60)
         ParallaxAlgorithm().save(acc, tmp_path, tag="scan002")
-        assert (tmp_path / "parallax_obf_scan002.npy").exists()
+        assert (tmp_path / "parallax_direct_ptycho_scan002.npy").exists()
     finally:
         acc.close()
 
 
-def test_offline_replay_saves_obf(tmp_path):
-    """The offline replay with `compute_obf` on a capture of a pass and a bit: at the end of the
-    finite acquisition parallax_obf.npy is the OBF of the frames held."""
+def test_offline_replay_saves_direct_ptycho(tmp_path):
+    """The offline replay with `compute_direct_ptycho` on a capture of a pass and a bit: at the end
+    of the finite acquisition parallax_direct_ptycho.npy is the direct ptychography of the frames
+    held, with the higher orders of its settings (flags → YAML → the geometry, angles in
+    degrees)."""
     from .helpers import offline_args
 
     frames = _frames(_NPOS + 30, seed=9)
     np.save(tmp_path / "scan.npy", frames)
+    higher = dict(C21=2.5e5, phi21=math.radians(20.0), C23=1.5e5, phi23=math.radians(-10.0),
+                  C30=4e7)
     flags = ["--scan", *map(str, _SCAN), "--energy", "300e3",
              "--semiangle", "4", "--angular-sampling", "0.307617", "--scan-sampling",
              f"{256 / 12}", "--defocus=-1.5e4", "--rotation=-15", "--c12=300",
              f"--phi12={math.degrees(0.4)}", "--center", "16.3", "15.6", "--flip-cols",
-             "--upsampling", "2"]
+             "--upsampling", "2", "--c21=2.5e5", "--phi21=20", "--c23=1.5e5", "--phi23=-10",
+             "--c30=4e7"]
     argv = offline_args(tmp_path, flags, tmp_path / "scan.npy", accumulate="latest",
-                        compute_obf=True)
+                        compute_direct_ptycho=True)
     out = subprocess.run([sys.executable, "-m", "live4d.parallax.offline", *argv], cwd=REPO,
                          capture_output=True, text=True, timeout=300)
     assert out.returncode == 0, out.stdout + out.stderr
@@ -495,16 +535,17 @@ def test_offline_replay_saves_obf(tmp_path):
     acc = ParallaxAccumulator(_geometry(), device="cpu", accumulate="latest", wrap_ids=True)
     acc.process(frames[:_NPOS], np.arange(_NPOS))
     acc.process(frames[_NPOS:], np.arange(_NPOS, _NPOS + 30))
-    saved = np.load(tmp_path / "out" / "parallax_obf.npy")
-    assert _rel(saved, _expected(acc, _geometry())) < 1e-4
+    saved = np.load(tmp_path / "out" / "parallax_direct_ptycho.npy")
+    assert _rel(saved, _expected(acc, _geometry(**higher))) < 1e-4
+    assert _rel(saved, _expected(acc, _geometry())) > 0.05          # they changed the image
 
 
 # ── physics: a simulated weak phase object ─────────────────────────────────────
 
 @pytest.mark.parametrize("scan, placement", [((48, 48), "lattice"), ((64, 64), "patch")])
 def test_weak_phase_object(scan, placement):
-    """Noiseless frames of a weak phase object: OBF has the sign of the phase and is closer to the
-    (band-limited) truth than the phase-flipped parallax image."""
+    """Noiseless frames of a weak phase object: direct ptychography has the sign of the phase and is
+    closer to the (band-limited) truth than the phase-flipped parallax image."""
     from live4d.parallax.tools.simulate_4dstem import SimParams, Simulation
 
     p = SimParams(scan=scan, detector=(48, 48), semiangle=10.0, angular_sampling=0.5,
@@ -518,9 +559,10 @@ def test_weak_phase_object(scan, placement):
                               rotation_angle=math.radians(-15.0))
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
     acc.process(frames, np.arange(len(frames)))
-    setup = ObfSetup.build(geo, device="cpu", dtype=torch.float64)
+    setup = DirectPtychoSetup.build(geo, device="cpu", dtype=torch.float64)
     assert setup.placement == placement
-    obf = reconstruct_once(acc._store, acc._visits, acc._store_kind, geo, setup=setup).numpy()
+    direct_ptycho = reconstruct_once(acc._store, acc._visits, acc._store_kind, geo,
+                                     setup=setup).numpy()
     flipped = acc.channels()["phase_flipped"].numpy()
     q = np.hypot(*np.meshgrid(np.fft.fftfreq(scan[0], g.scan_step),
                               np.fft.fftfreq(scan[1], g.scan_step), indexing="ij"))
@@ -530,8 +572,8 @@ def test_weak_phase_object(scan, placement):
     def corr(a):
         return np.corrcoef(a.ravel(), truth.ravel())[0, 1]
 
-    assert corr(obf) > 0.7
-    assert corr(obf) > corr(flipped) + 0.05
+    assert corr(direct_ptycho) > 0.7
+    assert corr(direct_ptycho) > corr(flipped) + 0.05
 
 
 def test_tracker_on_a_fractional_upsampling():
@@ -540,7 +582,7 @@ def test_tracker_on_a_fractional_upsampling():
     geo = _geometry(upsampling=2.4)
     assert geo.upsampled_scan_gpts == (29, 24)
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
-    tracker = ObfTracker(acc, live_every=0.02)
+    tracker = DirectPtychoTracker(acc, live_every=0.02)
     try:
         _feed(acc, passes=1)
         assert tracker._done_rows().shape == (29,)
@@ -552,8 +594,9 @@ def test_tracker_on_a_fractional_upsampling():
         acc.close()
 
 
-def test_the_bright_field_polarity_negates_obf_with_the_phase_flip():
-    """OBF is shown with the phase-flipped channel's sign: negated for `bright_field`."""
+def test_the_bright_field_polarity_negates_direct_ptycho_with_the_phase_flip():
+    """Direct ptychography is shown with the phase-flipped channel's sign: negated for
+    `bright_field`."""
     from live4d.algorithms.parallax.readout import ReadoutConfig
 
     images = {}
@@ -562,7 +605,7 @@ def test_the_bright_field_polarity_negates_obf_with_the_phase_flip():
         geo = _geometry()
         acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True,
                                   readout=ReadoutConfig(phase_flip_polarity=polarity))
-        tracker = ObfTracker(acc, live_every=0.02)
+        tracker = DirectPtychoTracker(acc, live_every=0.02)
         try:
             _feed(acc, passes=1)
             with ACC_LOCK:
@@ -574,3 +617,79 @@ def test_the_bright_field_polarity_negates_obf_with_the_phase_flip():
                                atol=1e-12)
     np.testing.assert_allclose(images["bright_field"][1], -images["phase"][1], rtol=1e-6,
                                atol=1e-6)
+
+
+# ── the higher orders: C21, C23, C30, direct ptychography's alone ──────────────────────────────
+
+def test_the_probe_takes_c10_on_the_axis():
+    """The geometry's C10 is parallax's best quadratic fit, C10 on the axis + b·C30 with b of the
+    shift fit's groups; the probe takes C10 on the axis. b of a disk of uniform pixels is
+    (2/3)·α², α the groups' edge, within the calibration's margin of the aperture's."""
+    from live4d.algorithms.direct_ptycho.core import geometry_key, probe_coefficients
+    from live4d.algorithms.parallax.calibration import shift_projection
+
+    plain = _geometry(c10=-2000.0)
+    assert probe_coefficients(plain) == plain.aberration_coefs           # no C30: the geometry's
+    geo = _geometry(c10=-2000.0, C21=500.0, phi21=0.3, C23=200.0, phi23=-0.2, C30=3e4)
+    b = shift_projection(geo)
+    alpha = 4e-3
+    assert 0.3 * alpha**2 < b < (2 / 3) * alpha**2
+    coefs = probe_coefficients(geo)
+    assert coefs["C10"] == pytest.approx(-2000.0 - b * 3e4)
+    assert {k: v for k, v in coefs.items() if k != "C10"} == {
+        k: v for k, v in geo.aberration_coefs.items() if k != "C10"}
+    assert geo.aberration_coefs["C10"] == -2000.0                         # the geometry's is kept
+    keys = {geometry_key(plain), geometry_key(geo)}
+    for name, value in (("C21", 500.0), ("phi21", 0.3), ("C23", 200.0), ("phi23", -0.2),
+                        ("C30", 3e4)):
+        keys.add(geometry_key(_geometry(c10=-2000.0, **{name: value})))
+    assert len(keys) == 7                                  # each term is its own setup
+
+
+@pytest.mark.parametrize("c10, step", [(0.0, 0.5), (-2000.0, 2.0)])
+def test_the_higher_orders_are_undone(c10, step):
+    """Noiseless frames of an amorphous film (weak, and the same everywhere), with C21, C23 and C30
+    of two radians each at the aperture's edge: direct ptychography with them in its geometry
+    correlates with the truth as well as on frames without them, and much better than with C10
+    and C12 alone. In focus at a fine step, and defocused at a coarse one; both take parallax's
+    C10 (the quadratic fit) from the geometry."""
+    from live4d.algorithms.direct_ptycho.aberrations import _edge_phase
+    from live4d.algorithms.parallax.calibration import shift_projection
+    from live4d.parallax.tools.simulate_4dstem import SimParams, Simulation
+
+    scan, edge = (48, 48), _edge_phase(10.0, 300e3)
+    higher = {"C21": 2 / edge["c21a"], "phi21": 0.5, "C23": 2 / edge["c23a"], "phi23": -0.3,
+              "C30": 2 / edge["c30"]}
+
+    def simulate(aberrations):
+        p = SimParams(scan=scan, detector=(48, 48), semiangle=10.0, angular_sampling=0.5,
+                      scan_step=step, aberrations=aberrations, rotation_deg=-15.0, dose=0,
+                      n_particles=0, film=0.1, seed=3)
+        sim = Simulation(p, device="cpu")
+        return sim, np.concatenate([f for _, f in sim.batches(512)])
+
+    sim, frames = simulate({"C10": c10, **higher})
+    g = sim.grid
+
+    def geometry(coefs):
+        return preprocess_geometry((48, 48), scan, (g.scan_step,) * 2, 300e3, 10.0, (0.5, 0.5),
+                                   aberration_coefs=coefs, rotation_angle=math.radians(-15.0))
+
+    q = np.hypot(*np.meshgrid(np.fft.fftfreq(scan[0], g.scan_step),
+                              np.fft.fftfreq(scan[1], g.scan_step), indexing="ij"))
+    band = q < 2 * 10e-3 / g.wavelength
+    truth = np.fft.ifft2(np.fft.fft2(sim.scan_phase()) * band).real
+
+    def corr(frames, geo):
+        acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
+        acc.process(frames, np.arange(len(frames)))
+        image = reconstruct_once(acc._store, acc._visits, acc._store_kind, geo,
+                                 device="cpu", dtype=torch.float64).numpy()
+        return np.corrcoef(image.ravel(), truth.ravel())[0, 1]
+
+    quadratic = {"C10": c10 + shift_projection(geometry({"C10": 0.0})) * higher["C30"]}
+    with_them = corr(frames, geometry({**higher, **quadratic}))
+    without = corr(frames, geometry(quadratic))
+    clean = corr(simulate({"C10": c10})[1], geometry({"C10": c10}))      # no higher orders at all
+    assert with_them > 0.6 and abs(with_them - clean) < 0.02, (with_them, clean)
+    assert with_them > without + 0.1, (with_them, without)

@@ -20,8 +20,9 @@ target (what the reconstruction flags carry):
         --defocus-schedule -2600 -2400 -2200 -2000 --out out/tuning
 
 Physics and conventions (those of the reconstruction, `live4d.algorithms.parallax`):
-  * probe `IFFT(A(k) exp(-iχ(k)))`, χ = π/λ α² (C10 + C12 cos 2(φ − φ12)), abTEM's convention
-    (C10 < 0 = underfocus, as the reference notebooks use for the apoferritin data);
+  * probe `IFFT(A(k) exp(-iχ(k)))`, χ = 2π/λ (α²/2 (C10 + C12 cos 2(φ − φ12)) + α³/3 (C21
+    cos(φ − φ21) + C23 cos 3(φ − φ23)) + α⁴/4 C30), abTEM's convention (C10 < 0 = underfocus, as
+    the reference notebooks use for the apoferritin data);
   * frequency axis 0 ("kx") runs along scan rows, as in `spatial_frequencies`;
   * the detector pixel at offset k_det from the disk center records the intensity at scan-frame
     frequency R(θ)·k_det — the active rotation the geometry applies (`rotation_angle` = θ);
@@ -55,7 +56,7 @@ from live4d.algorithms.parallax.orientation import (  # noqa: E402
     layout_frames,
     layout_shape,
 )
-from live4d.algorithms.parallax.readout import quadratic_aberration_surface  # noqa: E402
+from live4d.algorithms.parallax.readout import aberration_surface  # noqa: E402
 
 
 @dataclass
@@ -71,6 +72,7 @@ class SimParams:
     detector_layout: str = "rows,cols"
     dose: float = 2000.0                        # e / Å²; 0 → noiseless expected counts
     n_particles: int | None = None              # None → ~30% coverage
+    film: float = 0.0                           # rad rms of an amorphous film, its power out to ~1/Å
     seed: int = 0
     passes: int = 1                             # repeated scans of the same area, one series
     defocus_schedule: tuple | None = None       # actual C10 per pass (Å); None → the target
@@ -102,8 +104,11 @@ def sim_grid(p: SimParams) -> SimGrid:
     lam = _electron_wavelength(p.energy)
     dk_det = p.angular_sampling * 1e-3 / lam                       # 1/Å per detector pixel
     fov_det = 1.0 / dk_det                                         # detector-conjugate window, Å
+    a, higher = p.semiangle * 1e-3, p.aberrations.get
     c10 = max(abs(ab.get("C10", 0.0)) + abs(ab.get("C12", 0.0))
               for ab in (p.pass_aberrations(k) for k in range(max(1, p.passes))))
+    # the higher orders displace the edge of the probe as this much more defocus would
+    c10 += (abs(higher("C21", 0.0)) + abs(higher("C23", 0.0))) * a + abs(higher("C30", 0.0)) * a**2
     probe_d = 2 * p.semiangle * 1e-3 * c10 + 4 * lam / (p.semiangle * 1e-3)    # + focused size
     b = max(3, math.ceil(2.0 * probe_d / fov_det))
     b += (b + 1) % 2                                               # odd: centered bins
@@ -137,12 +142,16 @@ def make_object(p: SimParams, g: SimGrid) -> np.ndarray:
         else:
             blob = amp * np.exp(-0.5 * (r / (0.5 * radius)) ** 2)
         np.add.at(phase, ((iy % ny)[:, None], (ix % nx)[None, :]), blob)
-    # weak smooth background (a support film)
+    # weak smooth background (the support's thickness)
     noise = rng.standard_normal((ny, nx))
     ky = np.fft.fftfreq(ny, g.dx)[:, None]
     kx = np.fft.fftfreq(nx, g.dx)[None, :]
     smooth = np.fft.ifft2(np.fft.fft2(noise) * np.exp(-0.5 * (np.hypot(ky, kx) / 0.05) ** 2)).real
     phase += 0.03 * smooth / smooth.std()
+    if p.film > 0:                   # the texture of an amorphous film: power out to about 1 Å⁻¹
+        white = np.random.default_rng([p.seed, 1]).standard_normal((ny, nx))
+        film = np.fft.ifft2(np.fft.fft2(white) * np.exp(-0.5 * (np.hypot(ky, kx) / 0.5) ** 2)).real
+        phase += p.film * film / film.std()
     return phase
 
 
@@ -154,8 +163,8 @@ def make_probe(p: SimParams, g: SimGrid, device, aberrations: dict | None = None
     phi = np.arctan2(kya, kxa)
     dalpha = g.wavelength / (g.n_sim * g.dx)                       # one sim pixel, rad
     aperture = np.clip((p.semiangle * 1e-3 - alpha) / dalpha + 0.5, 0.0, 1.0)
-    chi = quadratic_aberration_surface(alpha, phi, g.wavelength,
-                                       p.aberrations if aberrations is None else aberrations)
+    chi = aberration_surface(alpha, phi, g.wavelength,
+                             p.aberrations if aberrations is None else aberrations)
     probe = np.fft.fftshift(np.fft.ifft2(aperture * np.exp(-1j * chi)))
     probe /= np.sqrt((np.abs(probe) ** 2).sum())
     return torch.as_tensor(probe.astype(np.complex64), device=device)
@@ -238,18 +247,31 @@ class Simulation:
 
 
 def reconstruct_flags(p: SimParams, g: SimGrid) -> list[str]:
-    """The `live4d.parallax.offline` flags that describe this dataset exactly."""
+    """The `live4d.parallax.offline` flags that describe this dataset exactly. With C30, --defocus
+    is what the shifts measure, C10 + b·C30 (`calibration.shift_projection` of the geometry the
+    flags give), as calibrate and autotune report it; direct ptychography takes C10 back."""
+    ab = p.aberrations
     raw = layout_shape(p.detector, p.detector_layout)
+    c10 = float(ab.get("C10", 0.0))
+    if ab.get("C30"):
+        from live4d.algorithms.parallax.calibration import shift_projection
+        from live4d.algorithms.parallax.engine import preprocess_geometry
+        geo = preprocess_geometry(p.detector, p.scan, (g.scan_step,) * 2, p.energy, p.semiangle,
+                                  (p.angular_sampling,) * 2, aberration_coefs={"C10": 0.0})
+        c10 += shift_projection(geo) * float(ab["C30"])
     flags = ["--detector", str(raw[0]), str(raw[1]), "--scan", str(p.scan[0]), str(p.scan[1]),
              "--energy", f"{p.energy:g}", "--semiangle", f"{p.semiangle:g}",
              "--angular-sampling", f"{p.angular_sampling:g}",
              "--scan-sampling", f"{g.scan_step:.6g}",
-             f"--defocus={p.aberrations.get('C10', 0.0):g}", f"--rotation={p.rotation_deg:g}"]
+             f"--defocus={c10:.6g}", f"--rotation={p.rotation_deg:g}"]
     center = layout_center(raw, p.detector_layout)            # the disk centre on the raw frames
     flags += ["--center", f"{center[0]:g}", f"{center[1]:g}"]
-    if p.aberrations.get("C12"):
-        flags += [f"--c12={p.aberrations['C12']:g}",
-                  f"--phi12={math.degrees(p.aberrations.get('phi12', 0.0)):g}"]
+    for name in ("12", "21", "23"):
+        if ab.get(f"C{name}"):
+            flags += [f"--c{name}={ab[f'C{name}']:g}",
+                      f"--phi{name}={math.degrees(ab.get(f'phi{name}', 0.0)):g}"]
+    if ab.get("C30"):
+        flags.append(f"--c30={ab['C30']:g}")
     if p.detector_layout != "rows,cols":
         flags += ["--detector-layout", p.detector_layout]
     if p.passes > 1:
@@ -348,6 +370,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Target astigmatism C12 (Å).")
     p.add_argument("--phi12", type=float, default=0.0, metavar="DEG",
                    help="Astigmatism angle phi12 (degrees).")
+    for name, what in (("21", "Axial coma"), ("23", "Threefold astigmatism")):
+        p.add_argument(f"--c{name}", type=float, default=0.0, metavar=f"C{name}_ANG",
+                       help=f"{what} C{name} (Å).")
+        p.add_argument(f"--phi{name}", type=float, default=0.0, metavar="DEG",
+                       help=f"{what} angle phi{name} (degrees).")
+    p.add_argument("--c30", type=float, default=0.0, metavar="C30_ANG",
+                   help="Spherical aberration C30 (Å; 1 µm = 10000).")
     p.add_argument("--rotation", type=float, default=d.rotation_deg, metavar="DEG",
                    help="Scan/detector rotation (degrees).")
     p.add_argument("--detector-layout", choices=list(DETECTOR_LAYOUTS), default=d.detector_layout,
@@ -359,6 +388,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "(.npy only).")
     p.add_argument("--n-particles", type=int, default=None, metavar="N",
                    help="Particles in the phase object (default: ~30%% area coverage).")
+    p.add_argument("--film", type=float, default=d.film, metavar="RAD",
+                   help="Add an amorphous film of this rms phase (rad), its power out to about "
+                        "1/Å as carbon's: the high frequencies the transfer fit reads C21, C23 "
+                        "and C30 from (default: none).")
     p.add_argument("--passes", type=int, default=1, metavar="N",
                    help="Scan the area this many times in one series (ids continue past the scan).")
     p.add_argument("--defocus-schedule", type=float, nargs="+", default=None, metavar="C10",
@@ -383,12 +416,18 @@ def main() -> None:
     aberrations = {"C10": args.defocus}
     if args.c12 or args.c12_schedule:
         aberrations.update(C12=args.c12, phi12=math.radians(args.phi12))
+    if args.c21:
+        aberrations.update(C21=args.c21, phi21=math.radians(args.phi21))
+    if args.c23:
+        aberrations.update(C23=args.c23, phi23=math.radians(args.phi23))
+    if args.c30:
+        aberrations.update(C30=args.c30)
     params = SimParams(scan=tuple(args.scan), detector=tuple(args.detector), energy=args.energy,
                        semiangle=args.semiangle, angular_sampling=args.angular_sampling,
                        scan_step=args.scan_step, aberrations=aberrations,
                        rotation_deg=args.rotation, detector_layout=args.detector_layout,
-                       dose=args.dose, n_particles=args.n_particles, seed=args.seed,
-                       passes=args.passes,
+                       dose=args.dose, n_particles=args.n_particles, film=args.film,
+                       seed=args.seed, passes=args.passes,
                        defocus_schedule=tuple(args.defocus_schedule) if args.defocus_schedule else None,
                        c12_schedule=tuple(args.c12_schedule) if args.c12_schedule else None)
     g = sim_grid(params)
