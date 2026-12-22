@@ -25,6 +25,12 @@ not valid (as on most crystals and 2D materials) a valid transfer fit gives C10 
 quadratic fit, as the shifts would), C12 and the rotation instead. Without it, a fit is the
 shifts' alone, about 30 ms of work on a GPU, and it starts on the rows held so far.
 
+**Reports** (`report`, service mode's `corrector_reports`): at a scan's end the runtime asks for a
+fit of that scan's whole field, whatever the mode and `higher_orders`. Its frames are read at once,
+so that the next scan cannot mix in; its fits (the shifts', then the transfer's) go on before the
+live fit's, between scans and during the next, or to the end (`finish_reports`) at the last. A
+report feeds neither the median nor follow.
+
 Like direct ptychography's tracker (`live4d.parallax.direct_ptycho`), it has no thread: its owner
 (`BatchSink.feed`, `ParallaxRuntime.idle`) calls `step(budget_s)` inside the parallax callbacks, on
 the runtime stream, and a fit advances by units of work of a few ms (a chunk of positions summed
@@ -89,6 +95,10 @@ MIN_CONTRAST = 1e-4
 MIN_EDGE_SHIFT_PX = 0.5
 #: invalid transfer fits from the last valid one before the next starts from scratch
 TRANSFER_MISSES = 3
+#: what a fit yields once it has read the store: what follows uses its own sums
+READ = "read"
+#: reports waiting for their fits, at most (each holds its scan's group images)
+REPORTS_PENDING = 2
 
 
 def _energy(wavelength: float) -> float:
@@ -143,9 +153,11 @@ class AutotuneTracker:
         self.fit_device = torch.device("cpu") if acc.device.type == "mps" else acc.device
         self.group_target = int(group_target)
         self._set_plan(bright_field_plan(acc.geometry, target=self.group_target))
-        # the transfer fit (C21, C23, C30 too), with `higher_orders`
+        # the transfer fit (C21, C23, C30 too), with `higher_orders` (and for reports)
         self.higher_orders = False
         self._tiles = None
+        self._report_tiles = None
+        self._reports: list[dict] = []         # reports read, their fits waiting
         self._forget_transfer()
         self._held = np.zeros(self.n, dtype=bool)
         self._max_id = -1
@@ -211,11 +223,18 @@ class AutotuneTracker:
     def close(self) -> None:
         self._closed = True
         self._job = None
+        reports, self._reports = self._reports, []
+        for rep in reports:               # none is lost unsaid (the runtime fits them first)
+            rep["on_done"](rep["tag"], None, "not fitted: the live fit closed first")
 
     def step(self, budget_s: float) -> bool:
-        """Advance the current fit (or start one, `every_s` after the last started) by about
-        `budget_s` of work; True when a fit finished."""
-        if self._closed or self.mode == "off" or budget_s <= 0:
+        """Advance a report's fit, else the current fit (or start one, `every_s` after the last
+        started) by about `budget_s` of work; True when a fit finished."""
+        if self._closed or budget_s <= 0:
+            return False
+        if self._reports:
+            return self._step_report(budget_s)
+        if self.mode == "off":
             return False
         now = time.monotonic()
         if self._job is None:
@@ -240,6 +259,79 @@ class AutotuneTracker:
             self.state, self.note = "error", f"fit failed: {exc}"
         self._job_busy += time.perf_counter() - t0
         return finished
+
+    # ── reports ──
+
+    def report(self, tag: str, on_done) -> None:
+        """A report of the whole field held now (a scan just ended, every position received):
+        its frames are read here, at once; its fits, the shifts' and the transfer's, go on in
+        `step`, before the live fit's, or in `finish_reports`. `on_done(tag, fit, note)` gets the
+        fit (`_fit_steps`'s result with `busy_s` and `latency_s`), or None and why there is
+        none: a fit that failed, or `REPORTS_PENDING` reports still waiting."""
+        if self._closed:
+            on_done(tag, None, "not fitted: the live fit is closed")
+            return
+        if len(self._reports) >= REPORTS_PENDING:
+            on_done(tag, None, f"not fitted: {len(self._reports)} reports were still waiting "
+                               f"for their fits (the scans came faster than the fits)")
+            return
+        ny, nx = self.scan_shape
+        b = max(1, math.ceil(math.sqrt(self.n / self.max_positions)))
+        job, began = self._fit_steps((0, ny, b), report=True), time.perf_counter()
+        try:
+            while next(job) is not READ:
+                pass
+        except StopIteration as done:
+            on_done(tag, {**done.value, "busy_s": time.perf_counter() - began, "latency_s": 0.0},
+                    "")
+            return
+        except (RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
+            on_done(tag, None, f"fit failed: {exc}")
+            return
+        self._reports.append({"tag": tag, "job": job, "on_done": on_done,
+                              "busy": time.perf_counter() - began, "began": time.monotonic()})
+
+    @property
+    def reports_pending(self) -> int:
+        return len(self._reports)
+
+    def _step_report(self, budget_s: float) -> bool:
+        """The first report's fit by about `budget_s` of work; True when it finished."""
+        rep = self._reports[0]
+        t0 = time.perf_counter()
+        try:
+            while time.perf_counter() - t0 < budget_s:
+                next(rep["job"])
+        except StopIteration as done:
+            self._reports.pop(0)
+            fit = done.value
+            fit.update(busy_s=rep["busy"] + time.perf_counter() - t0,
+                       latency_s=time.monotonic() - rep["began"])
+            rep["on_done"](rep["tag"], fit, "")
+            return True
+        except (RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
+            self._reports.pop(0)
+            rep["on_done"](rep["tag"], None, f"fit failed: {exc}")
+            return True
+        rep["busy"] += time.perf_counter() - t0
+        return False
+
+    def finish_reports(self) -> int:
+        """Fit every report waiting, to the end (a finite run's last scan, closing); how many."""
+        n = len(self._reports)
+        while self._reports:
+            self._step_report(math.inf)
+        return n
+
+    def _report_plan(self):
+        """The transfer fit's tiles and their column groups: `higher_orders`'s, or the reports'
+        own, made once."""
+        if self._tiles is not None:
+            return self._tiles, self._tile_group
+        if self._report_tiles is None:
+            plan = transfer_plan(self.acc.geometry)
+            self._report_tiles = (plan, torch.as_tensor(plan.column_group, device=self.device))
+        return self._report_tiles
 
     # ── a fit ──
 
@@ -288,8 +380,9 @@ class AutotuneTracker:
         cap = max(1, self.plan.usable_px // 32)
         return max(1, min(math.ceil(GROUP_COUNTS / max(per_px, 1.0)), cap))
 
-    def _fit_steps(self, region):
-        """A generator of the units of one fit; returns its result."""
+    def _fit_steps(self, region, report: bool = False):
+        """A generator of the units of one fit; returns its result. It yields `READ` once it has
+        read the store. A `report`'s fit always goes on to the transfer fit."""
         r0, r1, b = region
         ny, nx = self.scan_shape
         acc = self.acc
@@ -297,7 +390,8 @@ class AutotuneTracker:
         first, total = r0 * nx, (r1 - r0) * nx
         # the transfer fit on a whole region only: on the first pass's rows held so far it would be
         # slow (a fit from scratch) and biased (a small field: its tapered edges)
-        transfer = self._tiles is not None and r1 - r0 >= self._rows_needed()[1]
+        tiles_plan, tile_group = self._report_plan() if report else (self._tiles, self._tile_group)
+        transfer = tiles_plan is not None and (report or r1 - r0 >= self._rows_needed()[1])
         lo = 0
         sums = tiles = None
         while lo < total:
@@ -305,23 +399,25 @@ class AutotuneTracker:
             pos = torch.arange(first + lo, first + hi, device=self.device)
             values = _raw_float(acc._store[pos], acc._store_kind)
             if sums is None:
-                # groups large enough for the dose (bigger groups at a lower dose), once
+                # groups large enough for the dose (bigger groups at a lower dose), once; this
+                # fit keeps its plan, which another may replace meanwhile
                 need = self._min_px(values, total)
                 if need > self.plan.size ** 2:
                     self._set_plan(bright_field_plan(acc.geometry, target=self.group_target,
                                                      min_px=need))
-                sums = torch.zeros((self.plan.n_groups, total), dtype=torch.float32,
+                plan, column_group = self.plan, self._column_group
+                sums = torch.zeros((plan.n_groups, total), dtype=torch.float32,
                                    device=self.device)
-            sums[:, lo:hi] = group_sums(values, self._column_group, self.plan.n_groups).T
+            sums[:, lo:hi] = group_sums(values, column_group, plan.n_groups).T
             if transfer:
                 if tiles is None:
-                    tiles = torch.zeros((self._tiles.n_groups, total), dtype=torch.float32,
+                    tiles = torch.zeros((tiles_plan.n_groups, total), dtype=torch.float32,
                                         device=self.device)
-                tiles[:, lo:hi] = group_sums(values, self._tile_group, self._tiles.n_groups).T
+                tiles[:, lo:hi] = group_sums(values, tile_group, tiles_plan.n_groups).T
             lo = hi
             self._sync()
             yield
-        plan = self.plan
+        yield READ                                             # the store is not read after this
         ry, rx = (r1 - r0) // b, nx // b
         img = sums.view(plan.n_groups, r1 - r0, nx)[:, :ry * b, :rx * b]
         if b > 1:
@@ -375,11 +471,13 @@ class AutotuneTracker:
             tiles = tiles.view(-1, r1 - r0, nx)[:, :ry * b, :rx * b]
             if b > 1:
                 tiles = tiles.reshape(len(tiles), ry, b, rx, b).sum(dim=(2, 4))
-            out["higher"] = yield from self._transfer_steps(tiles, step, fit, not reasons)
+            out["higher"] = yield from self._transfer_steps(tiles, step, fit, not reasons, plan,
+                                                            tiles_plan)
             out["wall_s"] = time.perf_counter() - t_wall
         return out
 
-    def _transfer_steps(self, tiles: torch.Tensor, step: float, shifts: dict, valid: bool):
+    def _transfer_steps(self, tiles: torch.Tensor, step: float, shifts: dict, valid: bool,
+                        plan, tiles_plan):
         """All the aberrations (`fitting`) from the tiles' (K, Ny, Nx) counts over the region, a
         solve a unit: from the last valid fit, with C10, C12 and the rotation of the shifts when
         those are valid, else from scratch at the rotation and handedness of the shifts, or of the
@@ -388,21 +486,24 @@ class AutotuneTracker:
         geo, t0 = self.acc.geometry, time.perf_counter()
         energy, semiangle = _energy(float(geo.wavelength)), float(geo.semiangle_cutoff)
         tiles = tiles.to(self.fit_device)
-        key = (tuple(tiles.shape[1:]), step, energy, semiangle)
-        if self._frequencies is None or self._frequencies[0] != key:
+        key = (tuple(tiles.shape[1:]), step, energy, semiangle, id(tiles_plan))
+        fresh = self._frequencies is None or self._frequencies[0] != key
+        if fresh:
             self._frequencies = (key, ScanFrequencies(
-                tiles.shape[1:], step, energy, semiangle, self._tiles.kappa, self._tiles.pixel,
+                tiles.shape[1:], step, energy, semiangle, tiles_plan.kappa, tiles_plan.pixel,
                 device=self.fit_device))
+        frequencies = self._frequencies[1]     # held: a report's fit outlives a switch's reset
+        if fresh:
             self._sync()
             yield
-        spectra = Spectra(self._frequencies[1])
+        spectra = Spectra(frequencies)
         flat = tiles.reshape(len(tiles), -1)                  # every position of the region
         for pos in torch.arange(flat.shape[1], device=flat.device).split(CHUNK):
             spectra.add(flat[:, pos].T, pos)
             self._sync()                                       # a unit's work is done in it
             yield
         del tiles, flat
-        b = quadratic_projection(self.plan.kappa)            # the shifts see C10 + b·C30
+        b = quadratic_projection(plan.kappa)                 # the shifts see C10 + b·C30
         if self._transfer is not None:
             start, model = self._transfer
             start = dict(start)

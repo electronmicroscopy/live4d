@@ -47,6 +47,20 @@ guide ([GETTING_STARTED.md](GETTING_STARTED.md)).
     gives C10, C12 and the rotation. An invalid fit changes nothing.
   - `autotune_params` now says only what follow applies, of what is fitted. Its default is all
     six: `c10`, `c12`, `rotation`, `c21`, `c23` and `c30`.
+- **Corrector reports** (`corrector_reports`, `--corrector-reports`; with `accumulate: latest`).
+  Each complete scan's whole field gets the shift fit and the transfer fit, whatever autotune's
+  mode. It goes to `aberrations_scanNNN.json` and `aberrations.jsonl`, in a corrector's notation
+  (C1, A1, B2 = C21/3, A2, C3 ± their errors), with a recommendation. The scan's frames are read
+  at its end; the fits run in autotune's share between scans and during the next. The last scan
+  is fitted before the run closes, and offline at once.
+  - `tools/corrector` measures the corrector's response from scans with each knob stepped (its
+    scale, axes and cross-talk), prints the knob steps to take, and recommends.
+  - With the response (`corrector_response`) the reports give knob changes: damped (`gain`
+    0.5), scaled down to each knob's limit, and none from a fit that is not valid or within
+    tolerance. Without it they give the aberration changes, in the scan's frame.
+  - Nothing is sent to the corrector.
+  - Autotune's fits now keep their own group plan, so a report and a live fit under way cannot
+    swap it between them.
 - **The viewer's sliders move when autotune applies a fit.** Until now they kept the old values
   until the page was reloaded or a control was used.
 - **The viewer's sidebar is 400 px wide** (320 before; 360 beside the benchmarks on narrow

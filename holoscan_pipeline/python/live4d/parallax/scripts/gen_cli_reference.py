@@ -8,6 +8,7 @@ TARGET = Path(__file__).resolve().parents[5] / "docs/parallax/CLI.md"
 
 def _parsers():
     modules = ["offline", "tools.migrate_flags", "tools.simulate_4dstem", "tools.calibrate", "tools.commission",
+               "tools.corrector",
                "tools.calibrate_parallax",
                "tools.repeat_dstream", "tools.refocus_dstream", "tools.replay_to_zmq",
                "tools.record_dstream", "tools.npy_to_dstream", "tools.make_dstream", "tools.dstream",

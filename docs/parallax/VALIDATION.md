@@ -1,5 +1,104 @@
 # Validation records
 
+## Corrector reports: measure and recommend, 2026-12-22
+
+`corrector_reports` fits each complete scan's whole field at its end and writes the aberrations
+in a corrector's notation, with a recommendation. `tools/corrector` measures the corrector's
+response and recommends. Nothing is sent to a corrector: that needs the instrument and its
+interface, and is not part of this change.
+
+### Correctness
+
+- **jupiter** (the image, CUDA, A40s): every test in `tests/` and `tests/parallax/`, in parallel
+  groups: 548 passed, 47 skipped, 0 failed. That is the 529 before, plus 14 in
+  `test_corrector.py` and 5 settings cases.
+- **Mac (CPU):** `test_corrector.py` (14), settings (80), autotune (17), live control and the CLI
+  reference.
+
+`tests/parallax/test_corrector.py` checks:
+- **The notation:** B2 = C21/3, A1 = C12 and A2 = C23 in nm, C3 = C30 in µm, with the sliders'
+  angles. The phase at the edge is the transfer fit's own.
+- **The response:** a simulated corrector the fit does not see has A1's axes turned 34° and
+  scaled 0.92, B2's −50° and 1.1, A2's 120° and 0.8. B2's knobs also move A1 (0.25 nm per nm)
+  and C1. From two baselines and each knob stepped both ways twice, every entry is within 4.5
+  of its errors, with pulls of unit spread. Each knob's aberration, axis and cross-talk are
+  found, by name or, for knobs named k0…k6, from the response. Knobs that cannot be told apart
+  are refused.
+- **The loop:** from A1 6 nm, B2 30 nm and A2 60 nm, it comes within tolerance in at most 10
+  scans. That holds with the response measured with noise, 30% off in scale, and on a corrector
+  that is not linear. No knob steps past its limit, the C1 knob is never used, and C3 stays put.
+- **The gates:** nothing from an invalid fit, within tolerance, or within 2σ. A knob whose effect
+  is lost in its errors is not used. Without a response, the aberration changes come within
+  their own limits.
+- **The runtime:** service mode, autotune off, two scans of a simulated film with C21, C23 and
+  C30:
+  - Live, the first report waits for the steps between scans, and the last (`max_scans`) is
+    fitted at its end.
+  - Both reports agree with the simulation within 0.4 rad at the edge, and give knob changes
+    from a response file.
+  - Autotune's own fit is untouched.
+- **The deferred read:** a report reads the store before it returns. The next scan (zeros)
+  overwriting it changes nothing. At most two wait: the next is reported as not fitted at once,
+  and closing reports the waiting ones.
+- **An incomplete scan** is reported, not fitted.
+- **The tool:** steps, response, recommend and show, from a STEPS file and a JSONL log.
+
+### A closed loop on simulated scans
+
+`corrector_loop.py` (in `~/live4d-validation/hoa`) puts the tests' hidden corrector in front of
+simulated scans:
+- **The scans:** `simulate_4dstem` at 200 kV and 30 mrad, a film with particles, 128² positions
+  at 1 Å, C10 −400 Å.
+- **The fit:** the tracker's report fit (`AutotuneTracker.report`, as service mode runs it) on an
+  A40.
+- **The start:** A1 3 nm, B2 30 nm and A2 40 nm, which is 3.35, 2.02 and 0.90 rad at the edge,
+  with C3 5 µm held.
+
+| Step | Result |
+| --- | --- |
+| 16 scans: a baseline, each knob stepped both ways by about 1.5 rad, a second baseline | all valid; each fit within 0.15 rad of the truth at the edge, in 0.6–0.8 s of work |
+| The response | pulls of at most 1.2 (rms 0.45: the stated errors are conservative); each knob's scale within 3% and its axis within 2° |
+| The loop, gain 0.5, B2 steps of at most 15 nm | A1, B2, A2 in rad: 3.35, 2.02, 0.90 → 1.63, 0.93, 0.46 → 0.83, 0.48, 0.25 → 0.40, 0.19, 0.11 → 0.19, 0.19, 0.11, then "within tolerance" |
+
+C1 moved with B2's knobs, by their cross-talk. It is free by default.
+
+### Stress at 120,000 fps
+
+96×96 at 2×2, over one paced ZMQ connection, a one-pass warm-up first. `stress_rep.yaml` is
+the Phase 2 stress settings with `higher_orders`, plus `corrector_reports` and a simulated
+corrector's response (`corrector_response_sim.json`).
+
+| Run | Frames processed | Missing | Delivered | Reports | Host RSS | GPU memory |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| r02 ×55, one series | 3,604,480 | 0, 0 gaps | 120,008.0 fps | 2, valid: the warm-up's fitted during the main series (2.48 s of work, 5.3 s after its end); the main series' at close (0.37 s) | 2,056.6 → 2,056.7 MiB | 5,007–5,011 MiB |
+| −30 nm recording, 55 series of 65,536 | 3,604,480 + warm-up | 0, 0 gaps | 97.8 kHz median per series | 56, all fitted and valid: 0.36 s of work (median; 2.45 s the first), 0.5–5.2 s after each end | 2,057.1 MiB flat | 5,453 MiB flat |
+| the same 55 series, no reports | 3,604,480 + warm-up | 0, 0 gaps | 95.4 kHz median per series | — | 2,051.3 MiB flat | 5,013 MiB flat |
+
+All receivers exited with 0.
+- **The single series:** autotune made 22 fits and applied 3, direct ptychography was live at
+  100%, as in Phase 2. The reports' C21 (343, −438) Å, C23 (−271, 134) Å and C30 8.79 µm are
+  autotune's.
+- **The short series:** within each 0.55 s series the sender reached about 102 kHz and the
+  receiver about 97 kHz, with or without reports (101 and 95 kHz without). So the shortfall is
+  not the reports'. It is the cost of starting and ending a series every 1.55 s, and it was not
+  investigated further here.
+- **Costs of the reports:**
+  - 440 MiB of GPU memory: at most two scans' group images, and a second transfer fit's
+    workspace.
+  - Autotune's own fits: reports run first, so between back-to-back scans it made 15 fits
+    instead of 68. It applied 3 in both runs.
+
+Not measured: daqsim, unbinned (192²) throughput, RDMA (jupiter has no verbs device), a real
+corrector.
+
+### Reproducing
+
+On jupiter, in `~/live4d-validation/hoa`:
+- `suite.sh hoa` and `cal_split.sh hoa 8` run the tests.
+- `p3_runs.sh` runs the loop and both stress runs with reports.
+- The baseline without reports is `run_paced_build.sh hoa stress_norep_b stress_hoa2.yaml`
+  with the −30 nm recording, 55 repeats.
+
 ## Higher-order aberrations: live tuning through direct ptychography, 2026-12-22
 
 C21, C23 and C30 as settings (`c21`, `phi21`, `c23`, `phi23`, `c30`) that only direct

@@ -128,7 +128,10 @@ def test_parallax_optional_and_requires_explicit_physics():
     dict(compute_obf=True), dict(obf_share=0.3, direct_ptycho_share=0.3, accumulate="latest"),
     dict(c21=float("nan")), dict(phi23="10"), dict(c30=float("inf")),
     dict(autotune_params=["c10", "c40"]), dict(autotune_params=[]), dict(higher_orders=1),
-    dict(higher_orders="yes")])
+    dict(higher_orders="yes"), dict(corrector_reports=True), dict(corrector_reports="yes",
+                                                                 accumulate="latest"),
+    dict(corrector_response="response.json", accumulate="latest"),
+    dict(corrector_reports=True, corrector_response=1, accumulate="latest")])
 def test_parallax_rejects_invalid_settings(bad):
     with pytest.raises(ValueError):
         PipelineConfig(parallax=dict(PARALLAX_PHYSICS, **bad))
@@ -158,6 +161,16 @@ def test_parallax_higher_order_settings():
         **PARALLAX_PHYSICS)).parallax
     assert config["c21"] == 700 and config["phi23"] == 12 and config["c30"] == 6.5e4
     assert config["higher_orders"] and list(config["autotune_params"]) == ["c10", "c21"]
+
+
+def test_parallax_corrector_report_settings():
+    """Off by default; with accumulate latest, and a response only with the reports."""
+    defaults = PipelineConfig(parallax=dict(enabled=True, **PARALLAX_PHYSICS)).parallax
+    assert defaults["corrector_reports"] is False and defaults["corrector_response"] == ""
+    config = PipelineConfig(parallax=dict(
+        enabled=True, accumulate="latest", corrector_reports=True,
+        corrector_response="session/response.json", **PARALLAX_PHYSICS)).parallax
+    assert config["corrector_reports"] and config["corrector_response"] == "session/response.json"
 
 
 def test_the_old_obf_names_still_load_with_a_message(capsys):

@@ -335,6 +335,12 @@ parallax:
   autotune_share: 0.25       # share of the branch's time, like direct_ptycho_share
 ```
 
+**Corrector reports.** With `corrector_reports: true`, service mode writes each complete scan's
+aberrations to `out/aberrations_scanNNN.json`, in a corrector's notation (C1, A1, B2, A2, C3 ±
+their errors). It adds what to change, without sending anything to the corrector. After a
+baseline and one scan per knob stepped, `tools/corrector response` measures the corrector's
+response, and the reports then give knob changes ([corrector reports](GUIDE.md#corrector-reports)).
+
 ## For shadow-montage users
 
 The shadow montage (Seifer et al.) is parallax at a particular synchronization: each detector

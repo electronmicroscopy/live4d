@@ -15,7 +15,7 @@ DEFAULTS = dict(
     sync=None, render_bin=1, phase_flip_polarity="phase", phase_flip_keep_amplitude=None,
     higher_orders=False, autotune="off",
     autotune_params=("c10", "c12", "rotation", "c21", "c23", "c30"), autotune_share=0.25,
-    autotune_every=2.0, autotune_rows=0)
+    autotune_every=2.0, autotune_rows=0, corrector_reports=False, corrector_response="")
 
 #: the higher-order aberrations, which direct ptychography corrects and parallax does not: Å, and
 #: degrees for the angles
@@ -66,7 +66,7 @@ def validate(settings):
     values = DEFAULTS | settings
     for key in ("enabled", "flip_cols", "subtract_frame_mean", "phase_flip", "dc_correct",
                 "normalize", "coverage", "band_limit", "save_passes", "compute_direct_ptycho",
-                "precompute_direct_ptycho_weights", "higher_orders"):
+                "precompute_direct_ptycho_weights", "higher_orders", "corrector_reports"):
         if type(values[key]) is not bool:
             raise ValueError(f"parallax.{key} must be true or false")
     required = ("energy", "semiangle", "angular_sampling", "scan_sampling", "defocus", "rotation")
@@ -132,6 +132,12 @@ def validate(settings):
         raise ValueError("parallax.autotune_rows must be a nonnegative integer")
     if values["autotune"] != "off" and values["accumulate"] != "latest":
         raise ValueError("parallax autotune requires accumulate: latest")
+    if values["corrector_reports"] and values["accumulate"] != "latest":
+        raise ValueError("parallax.corrector_reports requires accumulate: latest")
+    if not isinstance(values["corrector_response"], str):
+        raise ValueError("parallax.corrector_response must be a path (or empty)")
+    if values["corrector_response"] and not values["corrector_reports"]:
+        raise ValueError("parallax.corrector_response is used by corrector_reports: set it too")
     if values["save_passes_dtype"] not in ("float32", "float16"):
         raise ValueError("Invalid parallax.save_passes_dtype")
     if values["suppress_nyquist"] not in ("auto", "on", "off"):

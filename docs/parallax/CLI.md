@@ -112,6 +112,51 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--device` | `None` | Torch device (default: cuda when available, else cpu). |
 | `--template` | `None` | A pipeline YAML to merge the result into (written as pipeline.yaml). |
 
+## `python -m live4d.parallax.tools.corrector`
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+
+**steps**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `--semiangle` | `required` | mrad. |
+| `--energy` | `required` | eV. |
+| `--rad` | `1.5` | The phase each step should move at the aperture's edge: large against the fit's errors, small enough for the fit to follow. |
+
+**response**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `steps` | `required` | The STEPS YAML: each scan's report and knob offsets. |
+| `--out` | `required` | The response JSON to write. |
+| `--knobs` | `None` | The knobs to fit, in this order (default: all those stepped). |
+| `--gain` | `None` | The share of the change toward the targets recommended at once, in (0, 1] (default 0.5, or the response's). |
+| `--tolerance-rad` | `None` | An aberration within max(RAD, 2σ) of its target at the aperture's edge is left alone (default 0.2, or the response's). |
+| `--max-step` | `None` | The largest change of a knob (its units); without a response, of an aberration (nm, C3 µm). All changes are scaled down together. |
+| `--target` | `None` | The aberrations to drive and their targets: C1 nm, C3 µm, A1, B2 and A2 0 or X,Y nm (default A1=0 B2=0 A2=0). The others are held. |
+| `--free` | `None` | Aberrations neither driven nor held (default C1: the scans are defocused on purpose). |
+
+**recommend**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `report` | `required` | A report (or calibrate's calibration.json). |
+| `--response` | `None` | The response JSON (without it: aberration changes, in the scan's frame). |
+| `--json` | `False` | Print the recommendation as JSON. |
+| `--gain` | `None` | The share of the change toward the targets recommended at once, in (0, 1] (default 0.5, or the response's). |
+| `--tolerance-rad` | `None` | An aberration within max(RAD, 2σ) of its target at the aperture's edge is left alone (default 0.2, or the response's). |
+| `--max-step` | `None` | The largest change of a knob (its units); without a response, of an aberration (nm, C3 µm). All changes are scaled down together. |
+| `--target` | `None` | The aberrations to drive and their targets: C1 nm, C3 µm, A1, B2 and A2 0 or X,Y nm (default A1=0 B2=0 A2=0). The others are held. |
+| `--free` | `None` | Aberrations neither driven nor held (default C1: the scans are defocused on purpose). |
+
+**show**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `reports` | `required` | Reports, JSONL logs (aberrations.jsonl) or calibration.json files. |
+
 ## `python -m live4d.parallax.tools.calibrate_parallax`
 
 | Parameter | Default | Description |
@@ -334,6 +379,8 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--autotune-share` | `0.25` | The share of the parallax branch's time the fit may take, as --direct-ptycho-share. |
 | `--autotune-every` | `2.0` | Seconds between the starts of two fits. |
 | `--autotune-rows` | `0` | Fit the N most recently written scan rows (0: the whole field); fewer rows follow the microscope faster. |
+| `--corrector-reports` | `False` | At the end of each complete scan, fit its whole field (the shifts, then the transfer: C1, A1, B2, A2 and C3, whatever --autotune) and write aberrations_scanNNN.json and a line of aberrations.jsonl to --out-dir, with what to change. Nothing is sent to the corrector. |
+| `--corrector-response` | `` | The corrector's measured response (tools/corrector response), so that the reports recommend knob changes; without it they give the aberration changes, in the scan's frame. |
 
 ## `python scripts/session_report.py`
 

@@ -237,7 +237,8 @@ ptychography's probe takes C10 = `defocus` − b·C30. Changing C30 therefore mo
 parallax image nor its focus.
 
 **Scale.** At 200 kV and 30 mrad, one radian at the aperture's edge is about 444 Å of C21 or C23,
-or 2 µm of C30. In a corrector's notation, A1 = C12, B2 = C21/3, A2 = C23 and C3 = C30.
+or 2 µm of C30. In a corrector's notation, A1 = C12, B2 = C21/3, A2 = C23 and C3 = C30
+([corrector reports](#corrector-reports)).
 
 **Quadratic by default.** Without `higher_orders` (the viewer's "higher orders" switch) the
 viewer shows the quadratic sliders and autotune fits the shifts alone. With it, or once a value
@@ -338,6 +339,104 @@ transfer fit there would be slow and, on a small field, biased by the scan's tap
     shift fit, and later fits came every 2 s.
   - While direct ptychography builds its weights, both shares are scaled down and the first fit
     takes longer. A larger `autotune_share` fits faster.
+
+## Corrector reports
+
+In service mode, `corrector_reports` reports the aberrations of each complete scan in a probe
+corrector's notation, with what to change. It measures and recommends; it never writes to the
+corrector. The operator applies the changes, scans again, and the next report shows the result.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `corrector_reports` | `false` | At the end of each complete scan, fit its whole field (the shifts, then [the transfer fit](#the-transfer-fit)), whatever `autotune` and `higher_orders` are. Write `aberrations_scanNNN.json` and a line of `aberrations.jsonl` to `out_dir`. Needs `accumulate: latest`. |
+| `corrector_response` | `""` | The corrector's measured response (`tools/corrector response`): the reports then recommend knob changes. Without it they give the aberration changes, in the scan's frame. |
+
+**A report** holds:
+- C1, A1, B2, A2 and C3 ± their stated errors, from the transfer fit:
+  - C1 = C10, the defocus on the axis;
+  - A1 = C12, B2 = C21/3 and A2 = C23, as x, y, magnitude and angle (the sliders' φ12, φ21,
+    φ23, in the scan's frame);
+  - all in nm, C3 = C30 in µm, each also as radians at the aperture's edge.
+- The C10, C12 and rotation (`shifts`), beside these with their own verdict.
+- The validity and its reasons. A report is valid when the transfer fit is.
+- Its cost (`busy_s`, the fit's work; `latency_s`, from the scan's end to the report).
+- The `recommendation`.
+
+An incomplete scan is reported as not fitted, with the sink's account of what was missing.
+
+**When the fit runs.**
+- At the scan's end the tracker reads its frames from the store at once, so the next scan cannot
+  mix in.
+- Live, the fits run in autotune's share: between scans on the service tick, and during the next
+  scan, before autotune's own fits.
+- The last scan (`max_scans`), and any fit still waiting when the run stops, is fitted to the
+  end before the run closes. Offline replays fit each report at once.
+- At most two scans wait. A scan after them is reported as not fitted: the scans came faster
+  than their fits.
+- A report changes neither autotune's median nor follow. Reports run first, so between scans
+  that come back to back autotune fits less often (15 fits instead of 68 over 55 scans at 120 kHz).
+- **Cost**, on the binned 256² Gd₂O₃ field on an A40: about 0.36 s of work once warm, 2.5 s for
+  the first. Reports came 0.5–5 s after their scans' ends at 120 kHz, with 440 MiB more GPU
+  memory ([validation](VALIDATION.md)).
+
+**Measuring the response.** The response is the aberrations' change per unit of each knob: its
+scale, the turn of its axes from the scan's frame, and its cross-talk into the others. It is
+measured, not assumed:
+1. Choose step sizes: `python -m live4d.parallax.tools.corrector steps --semiangle 30 --energy
+   200e3` gives about 1.5 rad at the edge. That is 1.3 nm of A1, 22 nm of B2, 67 nm of A2 and
+   3 µm of C3 at 30 mrad and 200 kV.
+2. Scan a baseline. Then scan once per knob, each stepped on its own and set back after. Both
+   signs and a repeat make the errors honest.
+3. List each scan's report and its knobs' offsets in a STEPS file:
+   ```yaml
+   - {report: out/aberrations_scan001.json, knobs: {}}
+   - {report: out/aberrations_scan002.json, knobs: {A1x: 1.3}}
+   - {report: out/aberrations_scan003.json, knobs: {A1y: 1.3}}
+   ```
+4. Run `python -m live4d.parallax.tools.corrector response steps.yaml --out response.json`.
+   Each term is fitted by weighted least squares, a0 + R·k. The errors are scaled up by the
+   reduced χ² where it exceeds 1, and invalid reports are left out.
+5. The tool prints each knob's aberration and scale, its axis's angle, and the cross-talk above
+   three errors.
+
+Name each knob after its aberration (C1, A1x, B2y, A2x …), or the response decides which one it
+is for. It takes, of the effects measured above three errors, the one with the most nm per unit.
+Radians at the edge would mislead: there a B2 knob's small parasitic A1 and C1 often outweigh its
+own B2.
+
+**Recommendations** (with `corrector_response`, or `tools/corrector recommend REPORT
+--response response.json`):
+- **None** from a fit that is not valid.
+- **None** when every aberration with a target is within max(`tolerance_rad`, 2σ) of it at the
+  aperture's edge.
+- **Targets:** A1, B2 and A2 → 0 by default; `--target C3=…` drives C3 too. The others are held
+  where they are, except the free ones (C1 by default: the scans are defocused on purpose).
+- **The step:** the knob changes whose predicted effect best matches the change wanted, in
+  radians at the edge over the aberrations driven and held, times `gain` (0.5). They are then
+  scaled down together until each knob is within its `max_step`. The report also gives the
+  deviations predicted after the change, and the change in every aberration (cross-talk).
+- **Knobs not used:**
+  - a knob for a free aberration;
+  - one whose effect is not measured above three errors;
+  - any at all when the knobs' effects cannot be told apart (a condition number over 10³, with
+    the knob columns normalized).
+- **Without a response:** the aberration changes, `gain` × (target − value), each within its own
+  limit. They are in the scan's frame; the corrector's may be turned from it.
+
+The policy (`gain`, `tolerance_rad`, `max_step`, `targets`, `free`) is stored in the response
+file. The `response` and `recommend` subcommands take it as flags.
+
+**A loop**, at a defocus where both fits are valid (several depths of field on a thin specimen):
+1. Read the report's knob changes.
+2. Apply them on the corrector.
+3. Scan again.
+4. Stop when a report says "within tolerance".
+
+In the tests, a simulated corrector converged from A1 6 nm, B2 30 nm and A2 60 nm within 10
+scans. It had turned axes and cross-talk, and converged with a response measured with noise, one
+30% off in scale and a corrector that is not linear. On simulated scans, with the response
+measured by the report fit, a loop from 3.4, 2.0 and 0.9 rad at the edge came within tolerance
+in five scans ([validation](VALIDATION.md)). No real corrector has been driven yet.
 
 ## Shadow-montage conventions
 

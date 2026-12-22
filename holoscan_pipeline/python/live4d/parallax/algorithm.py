@@ -115,6 +115,19 @@ class ParallaxAlgorithm(Algorithm):
             "--autotune-rows", type=int, default=0, metavar="N",
             help="Fit the N most recently written scan rows (0: the whole field); fewer rows "
                  "follow the microscope faster.")
+        c = parser.add_argument_group(
+            "corrector reports (measure and recommend; --accumulate latest)")
+        c.add_argument(
+            "--corrector-reports", action="store_true",
+            help="At the end of each complete scan, fit its whole field (the shifts, then the "
+                 "transfer: C1, A1, B2, A2 and C3, whatever --autotune) and write "
+                 "aberrations_scanNNN.json and a line of aberrations.jsonl to --out-dir, with "
+                 "what to change. Nothing is sent to the corrector.")
+        c.add_argument(
+            "--corrector-response", default="", metavar="PATH",
+            help="The corrector's measured response (tools/corrector response), so that the "
+                 "reports recommend knob changes; without it they give the aberration changes, "
+                 "in the scan's frame.")
 
     def preprocess_argv(self, argv: list[str]) -> list[str]:
         # `--defocus -1.5e4` etc.: scientific-notation negatives read as flags otherwise.
@@ -130,6 +143,13 @@ class ParallaxAlgorithm(Algorithm):
                 getattr(args, "accumulate", "scan") != "latest":
             problems.append("--autotune needs --accumulate latest (it fits the frames its store "
                             "holds)")
+        if getattr(args, "corrector_reports", False) and \
+                getattr(args, "accumulate", "scan") != "latest":
+            problems.append("--corrector-reports needs --accumulate latest (it fits the frames "
+                            "its store holds)")
+        if getattr(args, "corrector_response", "") and not getattr(args, "corrector_reports",
+                                                                   False):
+            problems.append("--corrector-response is used by --corrector-reports: give it too")
         return problems
 
     @staticmethod
@@ -183,7 +203,8 @@ class ParallaxAlgorithm(Algorithm):
             print(f"[parallax] accumulate=latest: keeping the newest frame per scan position "
                   f"(~{acc.store_bytes(itemsize) / 1e6:,.0f} MB on {acc.device}; the Python "
                   f"ingest stores 32-bit)", flush=True)
-            if getattr(args, "autotune", "off") != "off":
+            if getattr(args, "autotune", "off") != "off" or \
+                    getattr(args, "corrector_reports", False):
                 self._attach_autotune(acc, args)
             if getattr(args, "compute_direct_ptycho", False) or \
                     getattr(args, "precompute_direct_ptycho_weights", False):
@@ -224,11 +245,19 @@ class ParallaxAlgorithm(Algorithm):
         tracker = AutotuneTracker(acc, mode=args.autotune, params=tuple(args.autotune_params),
                                   every_s=args.autotune_every, rows=args.autotune_rows,
                                   apply=apply, rotation_offset_deg=offset, higher_orders=higher)
-        print(f"[parallax] autotune: {args.autotune}, fitting {tracker.plan.n_groups} groups of "
-              f"{tracker.plan.size}x{tracker.plan.size} bright-field px every "
-              f"{args.autotune_every:g} s" + (f" over the last {args.autotune_rows} rows"
-                                               if args.autotune_rows else "")
-              + (", then the transfer fit (C21, C23 and C30 too)" if higher else ""), flush=True)
+        groups = (f"{tracker.plan.n_groups} groups of {tracker.plan.size}x{tracker.plan.size} "
+                  f"bright-field px")
+        reports = getattr(args, "corrector_reports", False)
+        if args.autotune == "off":
+            print(f"[parallax] autotune: off; corrector reports fit each complete scan's whole "
+                  f"field ({groups}, then the transfer fit)", flush=True)
+        else:
+            print(f"[parallax] autotune: {args.autotune}, fitting {groups} every "
+                  f"{args.autotune_every:g} s" + (f" over the last {args.autotune_rows} rows"
+                                                   if args.autotune_rows else "")
+                  + (", then the transfer fit (C21, C23 and C30 too)" if higher else "")
+                  + ("; and each complete scan's whole field for its corrector report"
+                     if reports else ""), flush=True)
         return tracker
 
     def _update_autotune(self, acc, args) -> None:
