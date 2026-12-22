@@ -72,6 +72,7 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--bootstrap` | `200` | Resamples for the standard errors. |
 | `--no-loss` | `True` | Skip the variance-loss check (and its verdict test). |
 | `--descan-block` | `None` | Scan positions per block edge for the descan map (default: 1/16 of the scan). |
+| `--quadratic` | `False` | Fit the parallax geometry alone (C10, C12/phi12, the rotation and the flip, from the shifts), without the transfer fit of all the aberrations, which also checks it near focus. C21, C23 and C30 are then not written. |
 | `--refine-lattice` | `False` | Also refine C10 on the lattice beyond the scan's Nyquist frequency (opt-in: on a dynamical or busy specimen it can lock onto a narrow spike; check the plot). |
 | `--refine-band` | `None` | With --refine-lattice: the band (1/Å) searched for lattice spots. |
 | `--refine-span` | `None` | With --refine-lattice: search C10 within ± this of the shift fit. |
@@ -104,6 +105,7 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--bootstrap` | `200` | Resamples for the standard errors. |
 | `--no-loss` | `True` | Skip the variance-loss check (and its verdict test). |
 | `--descan-block` | `None` | Scan positions per block edge for the descan map (default: 1/16 of the scan). |
+| `--quadratic` | `False` | Fit the parallax geometry alone (C10, C12/phi12, the rotation and the flip, from the shifts), without the transfer fit of all the aberrations, which also checks it near focus. C21, C23 and C30 are then not written. |
 | `--refine-lattice` | `False` | Also refine C10 on the lattice beyond the scan's Nyquist frequency (opt-in: on a dynamical or busy specimen it can lock onto a narrow spike; check the plot). |
 | `--refine-band` | `None` | With --refine-lattice: the band (1/Å) searched for lattice spots. |
 | `--refine-span` | `None` | With --refine-lattice: search C10 within ± this of the shift fit. |
@@ -295,6 +297,11 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--rotation` | `None` | Scan/detector rotation (degrees). Required. |
 | `--c12` | `None` | Target astigmatism magnitude C12 (Å). Config default: 0. |
 | `--phi12` | `None` | Target astigmatism angle phi12 (degrees). Config default: 0. |
+| `--c21` | `None` | Axial coma C21 (Å), corrected by direct ptychography only: parallax stays quadratic, and --defocus stays its best quadratic fit (with --c30, direct ptychography's probe has C10 = --defocus − b·C30, b over the shift fit's bright-field groups). Config default: 0. |
+| `--phi21` | `None` | C21's angle phi21 (degrees). Direct ptychography only (see --c21). Config default: 0. |
+| `--c23` | `None` | Threefold astigmatism C23 (Å). Direct ptychography only (see --c21). Config default: 0. |
+| `--phi23` | `None` | C23's angle phi23 (degrees). Direct ptychography only (see --c21). Config default: 0. |
+| `--c30` | `None` | Spherical aberration C30 (Å; 1 µm = 10000). Direct ptychography only (see --c21). Config default: 0. |
 | `--upsampling` | `None` | Output-grid upsampling U >= 1 (finer grid → finer shifts); may be fractional: a round(N·U) grid of step/U pixels, each scan position rounded to its nearest pixel. Config default: 1. |
 | `--sync` | `None` | Shadow-montage synchronization Ns (Seifer et al.): sets --upsampling to Ns and \|C10\| to scan-sampling / (Ns · angular-sampling), so each detector pixel's shift is one output pixel; the sign of --defocus is kept. Ns may be fractional. |
 | `--energy` | `None` | Beam energy (eV; 300 kV = 300000). Required. |
@@ -321,8 +328,9 @@ Live acquisition uses `python -m live4d --config pipeline.yaml`; see [the guide]
 | `--precompute-direct-ptycho-weights` | `False` | Build direct ptychography's weights (its Gram: they depend on the probe, the bright-field pixels, the rotation and the output grid, not on the data) from the start and again after every retune, a step at a time beside the frames, so that choosing it in the viewer's channel list needs only a sweep of the frames held. The viewer's 'direct ptychography weights' checkbox. |
 | `--compute-direct-ptycho` | `False` | Reconstruct direct ptychography from the start, as choosing it in the viewer's channel list does: the live channel `direct_ptycho` and parallax_direct_ptycho.npy, on the parallax output grid, for a run without a viewer. It follows the frames the store holds within --direct-ptycho-share of the branch's time; slower than the frames, it lags and shows each position's newest frame. |
 | `--direct-ptycho-share` | `0.4` | The share of the parallax branch's time direct ptychography may take, on its stream: after each batch, this fraction of the time since the previous one (0.5-50 ms), saved up into steps of 8 ms, and of the live tick's period once no batch comes. Live, the share shrinks while the branch is busy. Direct ptychography keeps up with the frames when its rate times this share exceeds the frame rate. |
-| `--autotune` | `off` | Fit C10, C12/phi12 and the rotation to the shifts between the virtual bright-field images of the frames held, every --autotune-every seconds. measure: show the fit (± its error) beside the viewer's sliders; follow: also apply a valid fit that moved past a threshold, as moving the sliders would (moving one by hand drops back to measure). The viewer's 'fit aberrations' and 'apply fit' switches. |
-| `--autotune-params` | `['c10', 'c12', 'rotation']` | What follow mode applies: c10, c12 (C12 with phi12) and/or rotation. |
+| `--higher-orders` | `False` | C21, C23 and C30 live: the viewer's sliders for them (shown anyway when one is set), which direct ptychography alone corrects, and, with --autotune, the transfer fit that measures them, about half a second of work every fit, spread over the steps. Where the shifts are not valid (in focus, most crystals) the transfer fit gives C10, C12 and the rotation too. Without it the sliders and the fit are the quadratic ones. The viewer's 'higher orders' switch. |
+| `--autotune` | `off` | Fit C10, C12/phi12 and the rotation to the shifts between the virtual bright-field images of the frames held (and, with --higher-orders, all of them to the direct ptychography transfer), every --autotune-every seconds. measure: show the fit (± its error) beside the viewer's sliders; follow: also apply a valid fit that moved past a threshold, as moving the sliders would (moving one by hand drops back to measure). The viewer's 'fit aberrations' and 'apply fit' switches. |
+| `--autotune-params` | `['c10', 'c12', 'rotation', 'c21', 'c23', 'c30']` | What follow mode applies, of what is fitted: c10, c12 (C12 with phi12), rotation, c21, c23 and/or c30 (each with its angle; fitted with --higher-orders). Default: all of them. |
 | `--autotune-share` | `0.25` | The share of the parallax branch's time the fit may take, as --direct-ptycho-share. |
 | `--autotune-every` | `2.0` | Seconds between the starts of two fits. |
 | `--autotune-rows` | `0` | Fit the N most recently written scan rows (0: the whole field); fewer rows follow the microscope faster. |

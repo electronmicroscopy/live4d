@@ -14,6 +14,8 @@ weak phase object:
   • the tracker, stepped after batches with revisits and out of order, ends exactly on
     `reconstruct_once` of the final store; a retune rebuilds it; off and on again; a slow build is
     spread over steps that each keep to their budget;
+  • the probe takes C10 on the axis (parallax's C10 − b·C30), and C21, C23 and C30 in the geometry
+    undo them: as close to the truth as without them, in focus and defocused;
   • a simulated weak phase object comes out with the right sign and closer to the truth than the
     phase-flipped parallax image, on both placements (lattice and patch).
 """
@@ -50,10 +52,11 @@ _SCAN = (12, 10)
 _NPOS = _SCAN[0] * _SCAN[1]
 
 
-def _geometry(c10=-1.5e4, rotation=-15.0, upsampling=2, center=(16.3, 15.6), flip=True, scan=_SCAN):
+def _geometry(c10=-1.5e4, rotation=-15.0, upsampling=2, center=(16.3, 15.6), flip=True, scan=_SCAN,
+              **higher):
     return preprocess_geometry(
         (32, 32), scan, (256 / 12, 256 / 12), 300e3, 4.0, (0.307617, 0.307617),
-        aberration_coefs={"C10": c10, "C12": 300.0, "phi12": 0.4},
+        aberration_coefs={"C10": c10, "C12": 300.0, "phi12": 0.4, **higher},
         rotation_angle=math.radians(rotation), upsampling_factor=upsampling,
         probe_center=center, flip_cols=flip)
 
@@ -324,6 +327,34 @@ def test_tracker_follows_a_retune_and_can_be_switched_off():
         acc.close()
 
 
+def test_tracker_follows_the_higher_orders_alone():
+    """C21, C23 and C30 alone: parallax keeps its image, and direct ptychography rebuilds its
+    weights and ends on the frames held with the new probe."""
+    from live4d.algorithms.direct_ptycho.aberrations import _edge_phase
+
+    edge = _edge_phase(4.0, 300e3)
+    geo = _geometry()
+    acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
+    tracker = DirectPtychoTracker(acc, live_every=0.02)
+    try:
+        _feed(acc, passes=1)
+        with ACC_LOCK:
+            before = tracker.finalize(timeout_s=60)
+            parallax = acc.result().copy()
+        retuned = _geometry(C21=1 / edge["c21a"], phi21=0.4, C23=1 / edge["c23a"], C30=1 / edge["c30"])
+        with ACC_LOCK:
+            assert "parallax unchanged" in acc.set_geometry(retuned)
+            tracker.step(0.002)
+        assert tracker.weights_state() == "building" or tracker.state == "filling"
+        with ACC_LOCK:
+            after = tracker.finalize(timeout_s=60)
+            np.testing.assert_array_equal(acc.result(), parallax)
+        assert _rel(after, _expected(acc, retuned)) < 1e-4
+        assert _rel(after, before) > 0.05
+    finally:
+        acc.close()
+
+
 def test_the_channel_is_direct_ptycho_where_covered_and_the_phase_flipped_stand_in_elsewhere():
     geo = _geometry()
     acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
@@ -481,16 +512,20 @@ def test_a_continuous_run_saves_direct_ptycho_between_series_without_waiting(tmp
 def test_offline_replay_saves_direct_ptycho(tmp_path):
     """The offline replay with `compute_direct_ptycho` on a capture of a pass and a bit: at the end
     of the finite acquisition parallax_direct_ptycho.npy is the direct ptychography of the frames
-    held."""
+    held, with the higher orders of its settings (flags → YAML → the geometry, angles in
+    degrees)."""
     from .helpers import offline_args
 
     frames = _frames(_NPOS + 30, seed=9)
     np.save(tmp_path / "scan.npy", frames)
+    higher = dict(C21=2.5e5, phi21=math.radians(20.0), C23=1.5e5, phi23=math.radians(-10.0),
+                  C30=4e7)
     flags = ["--scan", *map(str, _SCAN), "--energy", "300e3",
              "--semiangle", "4", "--angular-sampling", "0.307617", "--scan-sampling",
              f"{256 / 12}", "--defocus=-1.5e4", "--rotation=-15", "--c12=300",
              f"--phi12={math.degrees(0.4)}", "--center", "16.3", "15.6", "--flip-cols",
-             "--upsampling", "2"]
+             "--upsampling", "2", "--c21=2.5e5", "--phi21=20", "--c23=1.5e5", "--phi23=-10",
+             "--c30=4e7"]
     argv = offline_args(tmp_path, flags, tmp_path / "scan.npy", accumulate="latest",
                         compute_direct_ptycho=True)
     out = subprocess.run([sys.executable, "-m", "live4d.parallax.offline", *argv], cwd=REPO,
@@ -501,7 +536,8 @@ def test_offline_replay_saves_direct_ptycho(tmp_path):
     acc.process(frames[:_NPOS], np.arange(_NPOS))
     acc.process(frames[_NPOS:], np.arange(_NPOS, _NPOS + 30))
     saved = np.load(tmp_path / "out" / "parallax_direct_ptycho.npy")
-    assert _rel(saved, _expected(acc, _geometry())) < 1e-4
+    assert _rel(saved, _expected(acc, _geometry(**higher))) < 1e-4
+    assert _rel(saved, _expected(acc, _geometry())) > 0.05          # they changed the image
 
 
 # ── physics: a simulated weak phase object ─────────────────────────────────────
@@ -581,3 +617,79 @@ def test_the_bright_field_polarity_negates_direct_ptycho_with_the_phase_flip():
                                atol=1e-12)
     np.testing.assert_allclose(images["bright_field"][1], -images["phase"][1], rtol=1e-6,
                                atol=1e-6)
+
+
+# ── the higher orders: C21, C23, C30, direct ptychography's alone ──────────────────────────────
+
+def test_the_probe_takes_c10_on_the_axis():
+    """The geometry's C10 is parallax's best quadratic fit, C10 on the axis + b·C30 with b of the
+    shift fit's groups; the probe takes C10 on the axis. b of a disk of uniform pixels is
+    (2/3)·α², α the groups' edge, within the calibration's margin of the aperture's."""
+    from live4d.algorithms.direct_ptycho.core import geometry_key, probe_coefficients
+    from live4d.algorithms.parallax.calibration import shift_projection
+
+    plain = _geometry(c10=-2000.0)
+    assert probe_coefficients(plain) == plain.aberration_coefs           # no C30: the geometry's
+    geo = _geometry(c10=-2000.0, C21=500.0, phi21=0.3, C23=200.0, phi23=-0.2, C30=3e4)
+    b = shift_projection(geo)
+    alpha = 4e-3
+    assert 0.3 * alpha**2 < b < (2 / 3) * alpha**2
+    coefs = probe_coefficients(geo)
+    assert coefs["C10"] == pytest.approx(-2000.0 - b * 3e4)
+    assert {k: v for k, v in coefs.items() if k != "C10"} == {
+        k: v for k, v in geo.aberration_coefs.items() if k != "C10"}
+    assert geo.aberration_coefs["C10"] == -2000.0                         # the geometry's is kept
+    keys = {geometry_key(plain), geometry_key(geo)}
+    for name, value in (("C21", 500.0), ("phi21", 0.3), ("C23", 200.0), ("phi23", -0.2),
+                        ("C30", 3e4)):
+        keys.add(geometry_key(_geometry(c10=-2000.0, **{name: value})))
+    assert len(keys) == 7                                  # each term is its own setup
+
+
+@pytest.mark.parametrize("c10, step", [(0.0, 0.5), (-2000.0, 2.0)])
+def test_the_higher_orders_are_undone(c10, step):
+    """Noiseless frames of an amorphous film (weak, and the same everywhere), with C21, C23 and C30
+    of two radians each at the aperture's edge: direct ptychography with them in its geometry
+    correlates with the truth as well as on frames without them, and much better than with C10
+    and C12 alone. In focus at a fine step, and defocused at a coarse one; both take parallax's
+    C10 (the quadratic fit) from the geometry."""
+    from live4d.algorithms.direct_ptycho.aberrations import _edge_phase
+    from live4d.algorithms.parallax.calibration import shift_projection
+    from live4d.parallax.tools.simulate_4dstem import SimParams, Simulation
+
+    scan, edge = (48, 48), _edge_phase(10.0, 300e3)
+    higher = {"C21": 2 / edge["c21a"], "phi21": 0.5, "C23": 2 / edge["c23a"], "phi23": -0.3,
+              "C30": 2 / edge["c30"]}
+
+    def simulate(aberrations):
+        p = SimParams(scan=scan, detector=(48, 48), semiangle=10.0, angular_sampling=0.5,
+                      scan_step=step, aberrations=aberrations, rotation_deg=-15.0, dose=0,
+                      n_particles=0, film=0.1, seed=3)
+        sim = Simulation(p, device="cpu")
+        return sim, np.concatenate([f for _, f in sim.batches(512)])
+
+    sim, frames = simulate({"C10": c10, **higher})
+    g = sim.grid
+
+    def geometry(coefs):
+        return preprocess_geometry((48, 48), scan, (g.scan_step,) * 2, 300e3, 10.0, (0.5, 0.5),
+                                   aberration_coefs=coefs, rotation_angle=math.radians(-15.0))
+
+    q = np.hypot(*np.meshgrid(np.fft.fftfreq(scan[0], g.scan_step),
+                              np.fft.fftfreq(scan[1], g.scan_step), indexing="ij"))
+    band = q < 2 * 10e-3 / g.wavelength
+    truth = np.fft.ifft2(np.fft.fft2(sim.scan_phase()) * band).real
+
+    def corr(frames, geo):
+        acc = ParallaxAccumulator(geo, device="cpu", accumulate="latest", wrap_ids=True)
+        acc.process(frames, np.arange(len(frames)))
+        image = reconstruct_once(acc._store, acc._visits, acc._store_kind, geo,
+                                 device="cpu", dtype=torch.float64).numpy()
+        return np.corrcoef(image.ravel(), truth.ravel())[0, 1]
+
+    quadratic = {"C10": c10 + shift_projection(geometry({"C10": 0.0})) * higher["C30"]}
+    with_them = corr(frames, geometry({**higher, **quadratic}))
+    without = corr(frames, geometry(quadratic))
+    clean = corr(simulate({"C10": c10})[1], geometry({"C10": c10}))      # no higher orders at all
+    assert with_them > 0.6 and abs(with_them - clean) < 0.02, (with_them, clean)
+    assert with_them > without + 0.1, (with_them, without)

@@ -27,7 +27,7 @@ from live4d.algorithms.parallax.engine import (
     ParallaxAccumulator,
     preprocess_geometry,
 )
-from live4d.parallax.settings import rename_flags
+from live4d.parallax.settings import AUTOTUNE_PARAMS, rename_flags
 
 
 class ParallaxAlgorithm(Algorithm):
@@ -82,17 +82,28 @@ class ParallaxAlgorithm(Algorithm):
         a = parser.add_argument_group(
             "live aberration fitting (autotune, beside parallax; --accumulate latest)")
         a.add_argument(
+            "--higher-orders", action="store_true",
+            help="C21, C23 and C30 live: the viewer's sliders for them (shown anyway when one is "
+                 "set), which direct ptychography alone corrects, and, with --autotune, the "
+                 "transfer fit that measures them, about half a second of work every fit, spread "
+                 "over the steps. Where the shifts are not valid (in focus, most crystals) the "
+                 "transfer fit gives C10, C12 and the rotation too. Without it the sliders and "
+                 "the fit are the quadratic ones. The viewer's 'higher orders' switch.")
+        a.add_argument(
             "--autotune", choices=("off", "measure", "follow"), default="off",
             help="Fit C10, C12/phi12 and the rotation to the shifts between the virtual bright-"
-                 "field images of the frames held, every --autotune-every seconds. measure: show "
+                 "field images of the frames held (and, with --higher-orders, all of them to the "
+                 "direct ptychography transfer), every --autotune-every seconds. measure: show "
                  "the fit (± its error) beside the viewer's sliders; follow: also apply a valid "
                  "fit that moved past a threshold, as moving the sliders would (moving one by "
                  "hand drops back to measure). The viewer's 'fit aberrations' and 'apply fit' "
                  "switches.")
         a.add_argument(
-            "--autotune-params", nargs="+", choices=("c10", "c12", "rotation"),
-            default=["c10", "c12", "rotation"], metavar="P",
-            help="What follow mode applies: c10, c12 (C12 with phi12) and/or rotation.")
+            "--autotune-params", nargs="+", choices=AUTOTUNE_PARAMS,
+            default=list(AUTOTUNE_PARAMS), metavar="P",
+            help="What follow mode applies, of what is fitted: c10, c12 (C12 with phi12), "
+                 "rotation, c21, c23 and/or c30 (each with its angle; fitted with "
+                 "--higher-orders). Default: all of them.")
         a.add_argument(
             "--autotune-share", type=float, default=0.25, metavar="F",
             help="The share of the parallax branch's time the fit may take, as "
@@ -209,13 +220,15 @@ class ParallaxAlgorithm(Algorithm):
         offset = float(args.rotation) - math.degrees(geo.rotation_angle or 0.0)
         apply = self.apply_fit or (lambda changes: self.retune(
             acc, args, {**changes, "applied_by": "autotune"}))
+        higher = bool(getattr(args, "higher_orders", False))
         tracker = AutotuneTracker(acc, mode=args.autotune, params=tuple(args.autotune_params),
                                   every_s=args.autotune_every, rows=args.autotune_rows,
-                                  apply=apply, rotation_offset_deg=offset)
+                                  apply=apply, rotation_offset_deg=offset, higher_orders=higher)
         print(f"[parallax] autotune: {args.autotune}, fitting {tracker.plan.n_groups} groups of "
               f"{tracker.plan.size}x{tracker.plan.size} bright-field px every "
               f"{args.autotune_every:g} s" + (f" over the last {args.autotune_rows} rows"
-                                               if args.autotune_rows else ""), flush=True)
+                                               if args.autotune_rows else "")
+              + (", then the transfer fit (C21, C23 and C30 too)" if higher else ""), flush=True)
         return tracker
 
     def _update_autotune(self, acc, args) -> None:
@@ -228,6 +241,7 @@ class ParallaxAlgorithm(Algorithm):
                 self._attach_autotune(acc, args)
             return
         tracker.set_mode(args.autotune)
+        tracker.set_higher_orders(bool(getattr(args, "higher_orders", False)))
 
     def _update_direct_ptycho(self, acc, args) -> None:
         """Bring the running accumulator's direct ptychography in line with `args` (the switch and
@@ -254,11 +268,17 @@ class ParallaxAlgorithm(Algorithm):
                           "again after a retune, so that choosing it in the channel list needs "
                           "only a sweep of the frames held "
                           "(parallax.precompute_direct_ptycho_weights)"},
+                {"name": "higher_orders", "label": "higher orders",
+                 "value": bool(getattr(args, "higher_orders", False)), "available": latest,
+                 "title": "C21, C23 and C30: their sliders, corrected by direct ptychography "
+                          "alone (parallax stays quadratic), and, while the aberrations are "
+                          "fitted, the transfer fit that measures them, about half a second of "
+                          "work every fit (parallax.higher_orders)"},
                 {"name": "autotune", "label": "fit aberrations", "value": mode != "off",
                  "available": latest,
-                 "title": "fit C10, C12 and the rotation to the frames held every few seconds; "
-                          "the fit (± its error) shows beside the sliders (parallax.autotune: "
-                          "measure)"},
+                 "title": "fit C10, C12 and the rotation (and, with 'higher orders', C21, C23 and "
+                          "C30) to the frames held every few seconds; the fit (± its error) "
+                          "shows beside the sliders (parallax.autotune: measure)"},
                 {"name": "autotune_follow", "label": "apply fit", "value": mode == "follow",
                  "available": latest,
                  "title": "also apply a valid fit that moved past its threshold, as moving the "
@@ -272,16 +292,25 @@ class ParallaxAlgorithm(Algorithm):
 
     # ── live tuning: C10, the rotation, and C12 as Cartesian components (like stigmators) ──
 
+    #: the higher orders' Cartesian components (`_ab`): name, the multiple of the angle
+    _COMPONENTS = (("12", 2), ("21", 1), ("23", 3))
+
     @staticmethod
-    def _c12_ab(args) -> tuple[float, float]:
-        c12, phi = float(args.c12 or 0.0), math.radians(float(args.phi12 or 0.0))
-        return c12 * math.cos(2 * phi), c12 * math.sin(2 * phi)
+    def _ab(args, name: str = "12", n: int = 2) -> tuple[float, float]:
+        """C_name (cos nφ, sin nφ) of `args.c<name>` (Å) and `args.phi<name>` (degrees)."""
+        c = float(getattr(args, f"c{name}", None) or 0.0)
+        phi = math.radians(float(getattr(args, f"phi{name}", None) or 0.0))
+        return c * math.cos(n * phi), c * math.sin(n * phi)
+
+    @classmethod
+    def _c12_ab(cls, args) -> tuple[float, float]:
+        return cls._ab(args, "12", 2)
 
     def live_params(self, args: argparse.Namespace) -> list[dict]:
         c10 = float(args.defocus)
         a, b = self._c12_ab(args)
         c12_span = max(100.0, 3 * math.hypot(a, b))
-        return [
+        quadratic = [
             {"name": "c10", "label": "C10", "unit": "Å", "value": c10, "step": 1,
              "span": max(300.0, 0.5 * abs(c10))},
             {"name": "rotation", "label": "rotation", "unit": "°", "value": float(args.rotation),
@@ -291,18 +320,51 @@ class ParallaxAlgorithm(Algorithm):
             {"name": "c12b", "label": "C12 b", "unit": "Å", "value": round(b, 3), "step": 1,
              "span": c12_span},
         ]
+        # the higher orders, shown where direct ptychography can run, with `higher_orders` or a
+        # value set (nothing applied is hidden); listed always, so that a reset restores them
+        higher = self._higher_params(args)
+        shown = getattr(args, "accumulate", "scan") == "latest" and (
+            bool(getattr(args, "higher_orders", False)) or any(p["value"] for p in higher))
+        return quadratic + [{**p, "hidden": not shown} for p in higher]
+
+    def _higher_params(self, args) -> list[dict]:
+        """The sliders of C21 and C23 (as C12's, Cartesian components) and of C30 (µm): direct
+        ptychography's alone. Each spans three radians at the aperture's edge, or three times its
+        value."""
+        from live4d.algorithms.direct_ptycho.aberrations import _edge_phase
+        edge = _edge_phase(float(args.semiangle), float(args.energy))
+        only = ("corrected by direct ptychography only: parallax stays quadratic, and C10 stays "
+                "its best quadratic fit (parallax.{})")
+        out = []
+        for name, n, label in (("21", 1, "C21"), ("23", 3, "C23")):
+            a, b = self._ab(args, name, n)
+            span = max(3 / edge[f"c{name}a"], 3 * math.hypot(a, b))
+            for part, value in (("a", a), ("b", b)):
+                out.append({"name": f"c{name}{part}", "label": f"{label} {part}", "unit": "Å",
+                            "value": round(value, 1), "step": 1, "span": round(span),
+                            "title": f"{label} ({'cos' if part == 'a' else 'sin'} "
+                                     f"{n if n > 1 else ''}φ{name}), "
+                                     + only.format(f"c{name}, phi{name}")})
+        c30 = float(getattr(args, "c30", None) or 0.0) / 1e4
+        out.append({"name": "c30", "label": "C30", "unit": "µm", "value": round(c30, 3),
+                    "step": 0.05, "span": round(max(3 / edge["c30"] / 1e4, 3 * abs(c30)), 1),
+                    "title": "C30 (µm), " + only.format("c30, in Å")})
+        return out
 
     def retune(self, acc: Accumulator, args: argparse.Namespace, values: dict) -> str:
         """C10 → --defocus, rotation → --rotation, (C12 a, C12 b) = C12 (cos 2φ12, sin 2φ12) →
-        --c12 / --phi12; then re-shift the running accumulator (`set_geometry`, after which direct
+        --c12 / --phi12, and likewise C21 (cos φ21, sin φ21), C23 (cos 3φ23, sin 3φ23) and C30
+        (µm) → --c21 … --c30 (Å), direct ptychography's alone; then re-shift the running
+        accumulator (`set_geometry`, after which direct
         ptychography's next steps rebuild its weights). "direct_ptycho" starts or stops the direct
         ptychography reconstruction (the channel), "direct_ptycho_weights" its weights'
         precomputation (the switch). "autotune" and "autotune_follow" switch the live fit between
         off, measure and follow; values marked `applied_by: autotune` are the fit's own, any other
-        geometry change drops follow back to measure."""
-        unknown = set(values) - {"c10", "rotation", "c12a", "c12b", "direct_ptycho",
-                                 "direct_ptycho_weights", "autotune", "autotune_follow",
-                                 "applied_by"}
+        geometry change drops follow back to measure. "higher_orders" shows the higher orders'
+        sliders and adds the transfer fit to autotune's."""
+        unknown = set(values) - {"c10", "rotation", "c12a", "c12b", "c21a", "c21b", "c23a",
+                                 "c23b", "c30", "direct_ptycho", "direct_ptycho_weights",
+                                 "higher_orders", "autotune", "autotune_follow", "applied_by"}
         if unknown:
             raise ValueError(f"not tunable: {', '.join(sorted(unknown))}")
         values = dict(values)
@@ -311,9 +373,13 @@ class ParallaxAlgorithm(Algorithm):
         direct_ptycho = values.pop("direct_ptycho", None)
         weights = values.pop("direct_ptycho_weights", None)
         fit, follow = values.pop("autotune", None), values.pop("autotune_follow", None)
+        higher = values.pop("higher_orders", None)
         if (direct_ptycho or weights) and args.accumulate != "latest":
             raise ValueError("direct ptychography needs accumulate latest: it follows the frames "
                              "the store holds")
+        if higher and args.accumulate != "latest":
+            raise ValueError("the higher orders need accumulate latest: direct ptychography "
+                             "alone corrects them")
         if (fit or follow) and args.accumulate != "latest":
             raise ValueError("autotune needs accumulate latest: it fits the frames the store holds")
         if direct_ptycho is not None:
@@ -330,6 +396,12 @@ class ParallaxAlgorithm(Algorithm):
             notes.append("set by hand: autotune back to measure")
         changed = autotune != getattr(args, "autotune", "off")
         args.autotune = autotune
+        if higher is not None and bool(higher) != bool(getattr(args, "higher_orders", False)):
+            args.higher_orders = bool(higher)
+            changed = True
+            notes.append("higher orders: their sliders, and the transfer fit while the "
+                         "aberrations are fitted" if higher else
+                         "the quadratic fit only (C21, C23 and C30 keep the values set)")
         if values:
             notes.append(("fit applied: " if by_fit else "")
                          + self._retune_geometry(acc, args, values))
@@ -344,18 +416,28 @@ class ParallaxAlgorithm(Algorithm):
             args.defocus = float(values["c10"])
         if "rotation" in values:
             args.rotation = float(values["rotation"])
-        if "c12a" in values or "c12b" in values:
-            a0, b0 = self._c12_ab(args)
-            a, b = float(values.get("c12a", a0)), float(values.get("c12b", b0))
-            args.c12 = math.hypot(a, b)
-            args.phi12 = math.degrees(math.atan2(b, a)) / 2
+        for name, n in self._COMPONENTS:
+            if f"c{name}a" in values or f"c{name}b" in values:
+                a0, b0 = self._ab(args, name, n)
+                a = float(values.get(f"c{name}a", a0))
+                b = float(values.get(f"c{name}b", b0))
+                setattr(args, f"c{name}", math.hypot(a, b))
+                setattr(args, f"phi{name}", math.degrees(math.atan2(b, a)) / n)
+        if "c30" in values:
+            args.c30 = float(values["c30"]) * 1e4               # the slider's µm, in Å
         _, geo = self._geometry(args)
         return acc.set_geometry(geo) if acc is not None else "from the first frame"
 
     def tuned_flags(self, args: argparse.Namespace) -> list[str]:
         flags = [f"--defocus={float(args.defocus):.1f}", f"--rotation={float(args.rotation):.2f}"]
-        if args.c12:
-            flags += [f"--c12={float(args.c12):.1f}", f"--phi12={float(args.phi12 or 0.0):.1f}"]
+        for name in ("12", "21", "23"):
+            if getattr(args, f"c{name}", None):
+                flags += [f"--c{name}={float(getattr(args, f'c{name}')):.1f}",
+                          f"--phi{name}={float(getattr(args, f'phi{name}', None) or 0.0):.1f}"]
+        if getattr(args, "c30", None):
+            flags.append(f"--c30={float(args.c30):.0f}")
+        if getattr(args, "higher_orders", False):
+            flags.append("--higher-orders")
         if getattr(args, "precompute_direct_ptycho_weights", False):
             flags.append("--precompute-direct-ptycho-weights")
         return flags

@@ -216,7 +216,10 @@ measured angle on that twin, not exactly 0° or 180°.
   check by the variance loss. These are the values written to the YAML;
 - **all the aberrations up to C30**, from the direct ptychography transfer: C10, C12, C21 (coma),
   C23 (threefold astigmatism) and C30, with errors and also as C1, A1, B2, A2 and C3. Parallax
-  corrects C10 and C12 only; the others tell you what to correct on the instrument.
+  corrects C10 and C12 only. When this fit is valid, C21, C23 and C30 are written to the YAML
+  too, with `higher_orders: true`, and direct ptychography corrects them; they also tell you
+  what to correct on the instrument. `--quadratic` skips this fit, for the parallax geometry
+  alone.
 
 **What it writes:**
 - `calibration.yaml`: the `scan:` and `parallax:` blocks;
@@ -271,6 +274,10 @@ the phase-flipped parallax image by default, and direct ptychography on request:
 
 - **Sliders:** C10, C12 (as two Cartesian components, like stigmators) and the rotation. With
   `accumulate: latest` a change re-renders every frame held at once.
+- **Higher-order sliders** (with `accumulate: latest`, the **higher orders** switch or a value
+  set): C21 and C23 (two components each) and C30 (µm). They correct direct ptychography only
+  and leave the parallax image as it is
+  ([higher-order aberrations](GUIDE.md#higher-order-aberrations)).
 - **The power spectrum:** what to watch while tuning. Astigmatism shows as streaks or elliptical
   rings, a wrong defocus as rings out of place. In focus at the target the rings are round and
   continuous.
@@ -278,9 +285,14 @@ the phase-flipped parallax image by default, and direct ptychography on request:
   ptychography weights** to build its weights in advance.
 - **Autotune:**
   - **fit aberrations** fits C10, C12 and the rotation to the frames held every
-    `autotune_every` seconds, and shows the fit ± its error beside each slider.
+    `autotune_every` seconds, and shows the fit ± its error beside each slider. This quadratic
+    fit is the shifts' alone, about 30 ms of work, and starts on the first rows held.
+  - **higher orders** adds C21, C23 and C30, from the direct ptychography transfer of the whole
+    field (about half a second of work a fit). That fit also gives C10, C12 and the rotation
+    where the shifts cannot (in focus).
   - **apply fit** also moves the sliders to a valid fit that moved past its threshold (a
-    quarter depth of field in C10, 0.1° in rotation, 2 Å in C12, or 2σ).
+    quarter depth of field in C10, 0.1° in rotation, 2 Å in C12, 0.2 rad at the aperture's
+    edge in the higher orders, or 2σ).
   - Moving a slider by hand turns **apply fit** off again.
 
 ![Autotune following the microscope's focus](images/autotune_walk.png)
@@ -314,7 +326,10 @@ microscope C10, replayed by daqsim at 40 kHz into Live4D on an A40.*
 parallax:
   accumulate: latest
   autotune: measure          # off | measure | follow; the viewer's switches change it
-  autotune_params: [c10, c12, rotation]   # what follow may apply
+  higher_orders: false       # true: also fit C21, C23 and C30 (for direct ptychography;
+                             # in focus, a fine step) and show their sliders
+  autotune_params: [c10, c12, rotation, c21, c23, c30]   # what follow may apply, of what
+                                                         # is fitted
   autotune_every: 2.0        # s between fits
   autotune_rows: 0           # 0: the whole field; N: the N newest rows
   autotune_share: 0.25       # share of the branch's time, like direct_ptycho_share

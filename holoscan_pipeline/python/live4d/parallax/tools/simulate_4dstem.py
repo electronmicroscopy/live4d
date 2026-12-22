@@ -247,18 +247,31 @@ class Simulation:
 
 
 def reconstruct_flags(p: SimParams, g: SimGrid) -> list[str]:
-    """The `live4d.parallax.offline` flags that describe this dataset exactly."""
+    """The `live4d.parallax.offline` flags that describe this dataset exactly. With C30, --defocus
+    is what the shifts measure, C10 + b·C30 (`calibration.shift_projection` of the geometry the
+    flags give), as calibrate and autotune report it; direct ptychography takes C10 back."""
+    ab = p.aberrations
     raw = layout_shape(p.detector, p.detector_layout)
+    c10 = float(ab.get("C10", 0.0))
+    if ab.get("C30"):
+        from live4d.algorithms.parallax.calibration import shift_projection
+        from live4d.algorithms.parallax.engine import preprocess_geometry
+        geo = preprocess_geometry(p.detector, p.scan, (g.scan_step,) * 2, p.energy, p.semiangle,
+                                  (p.angular_sampling,) * 2, aberration_coefs={"C10": 0.0})
+        c10 += shift_projection(geo) * float(ab["C30"])
     flags = ["--detector", str(raw[0]), str(raw[1]), "--scan", str(p.scan[0]), str(p.scan[1]),
              "--energy", f"{p.energy:g}", "--semiangle", f"{p.semiangle:g}",
              "--angular-sampling", f"{p.angular_sampling:g}",
              "--scan-sampling", f"{g.scan_step:.6g}",
-             f"--defocus={p.aberrations.get('C10', 0.0):g}", f"--rotation={p.rotation_deg:g}"]
+             f"--defocus={c10:.6g}", f"--rotation={p.rotation_deg:g}"]
     center = layout_center(raw, p.detector_layout)            # the disk centre on the raw frames
     flags += ["--center", f"{center[0]:g}", f"{center[1]:g}"]
-    if p.aberrations.get("C12"):
-        flags += [f"--c12={p.aberrations['C12']:g}",
-                  f"--phi12={math.degrees(p.aberrations.get('phi12', 0.0)):g}"]
+    for name in ("12", "21", "23"):
+        if ab.get(f"C{name}"):
+            flags += [f"--c{name}={ab[f'C{name}']:g}",
+                      f"--phi{name}={math.degrees(ab.get(f'phi{name}', 0.0)):g}"]
+    if ab.get("C30"):
+        flags.append(f"--c30={ab['C30']:g}")
     if p.detector_layout != "rows,cols":
         flags += ["--detector-layout", p.detector_layout]
     if p.passes > 1:

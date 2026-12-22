@@ -28,8 +28,41 @@ guide ([GETTING_STARTED.md](GETTING_STARTED.md)).
   apart by more than three errors and a quarter of it makes the calibration not valid, since near
   focus the shifts can settle on a wrong geometry. The 2026-11-03 Gd₂O₃ recordings calibrate as
   before. Tested against abTEM multislice: see [VALIDATION.md](VALIDATION.md).
+- **Direct ptychography corrects C21, C23 and C30**, set as `c21`/`phi21`, `c23`/`phi23` and
+  `c30` (Å, the angles in degrees; flags `--c21` … `--c30`), and parallax stays quadratic.
+  `defocus` keeps its meaning, the best quadratic fit (with C30, the defocus on the axis + b·C30,
+  b over the shift fit's groups), and direct ptychography's probe takes the axial value. With the
+  default 0 nothing changes.
+  - **Quadratic by default.** `higher_orders` (`--higher-orders`, the viewer's "higher orders"
+    switch, off by default) shows their sliders and adds the transfer fit to autotune's. Without
+    it the viewer shows the quadratic sliders, unless one of the higher orders is set, and
+    autotune fits the shifts alone.
+  - The viewer has sliders for C21 and C23 (two components each) and C30 (µm). A change to these
+    alone leaves the parallax image as it is and rebuilds direct ptychography's weights.
+  - `tools/calibrate` writes them to the YAML and the flags, with `higher_orders: true`, when its
+    transfer fit is valid. `--quadratic` skips that fit, for the parallax geometry alone.
+  - With `higher_orders` autotune runs the transfer fit live on whole regions, a solve or a
+    chunk at a time within autotune's share, and follow applies C21, C23 and C30 from a valid
+    fit. Where the shifts are not valid (in focus, most crystals), a valid transfer fit also
+    gives C10, C12 and the rotation. An invalid fit changes nothing.
+  - `autotune_params` now says only what follow applies, of what is fitted. Its default is all
+    six: `c10`, `c12`, `rotation`, `c21`, `c23` and `c30`.
+- **The viewer's sliders move when autotune applies a fit.** Until now they kept the old values
+  until the page was reloaded or a control was used.
+- **The viewer's sidebar is 400 px wide** (320 before; 360 beside the benchmarks on narrow
+  windows). Each parameter is one row: its name, slider, value, unit and, while autotune runs,
+  its fit, in columns that line up. Before, a later rule shrank the names, so "C12 a" wrapped,
+  and the fits ran off the sidebar.
+- **The sink pays back a follower's overrun:** a step of autotune or direct ptychography that runs
+  past its budget is taken from its next budgets, up to 0.1 s. Until now an overrun was free.
+  - With the transfer fit, it was not enough: its spectrum chunks did not synchronise, so a step
+    could queue 0.4–0.8 s of GPU work. Autotune took several times its share, and daqsim dropped
+    8,391 of 524,288 frames at 40 kHz.
+  - Both are fixed. With the quadratic fit alone, nothing changed: 12 fits against 13, and no
+    frame dropped either way.
 - **`tools/simulate_4dstem`** takes `--c21/--phi21`, `--c23/--phi23` and `--c30`, and `--film`:
-  an amorphous film, whose high frequencies hold these aberrations as carbon's do.
+  an amorphous film, whose high frequencies hold these aberrations as carbon's do. Its
+  reconstruction flags carry them, with `--defocus` as the shifts measure it.
 - **Calibration numerics:** `live4d/algorithms/parallax/calibration.py` now holds them,
   shared by the tools and the live fit. Additions:
   - a fixed handedness (`fit_geometry(flip_cols=)`): det M tells it only while

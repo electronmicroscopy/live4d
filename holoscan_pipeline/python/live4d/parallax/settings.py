@@ -3,7 +3,8 @@ import math
 
 DEFAULTS = dict(
     enabled=False, energy=None, semiangle=None, angular_sampling=None, scan_sampling=None,
-    defocus=None, rotation=None, rotation_prior=None, center=None, c12=None, phi12=None, upsampling=1,
+    defocus=None, rotation=None, rotation_prior=None, center=None, c12=None, phi12=None,
+    c21=None, phi21=None, c23=None, phi23=None, c30=None, upsampling=1,
     flip_cols=False, detector_layout=None, subtract_frame_mean=False,
     phase_flip=True, dc_correct=True, normalize=False, coverage=False,
     lowpass=None, highpass=None, butterworth_order=12, suppress_nyquist="auto", band_limit=False,
@@ -12,8 +13,16 @@ DEFAULTS = dict(
     viewer_port=0, viewer_host="127.0.0.1",
     compute_direct_ptycho=False, precompute_direct_ptycho_weights=False, direct_ptycho_share=0.4,
     sync=None, render_bin=1, phase_flip_polarity="phase", phase_flip_keep_amplitude=None,
-    autotune="off", autotune_params=("c10", "c12", "rotation"), autotune_share=0.25,
+    higher_orders=False, autotune="off",
+    autotune_params=("c10", "c12", "rotation", "c21", "c23", "c30"), autotune_share=0.25,
     autotune_every=2.0, autotune_rows=0)
+
+#: the higher-order aberrations, which direct ptychography corrects and parallax does not: Å, and
+#: degrees for the angles
+HIGHER_ORDERS = ("c21", "phi21", "c23", "phi23", "c30")
+#: what autotune's follow mode may apply; c21, c23 and c30 (each with its angle) come from the
+#: transfer fit, which runs with `higher_orders`
+AUTOTUNE_PARAMS = ("c10", "c12", "rotation", "c21", "c23", "c30")
 
 #: settings renamed since a release: the old names still load (their flags too), with a message
 RENAMED = dict(compute_obf="compute_direct_ptycho", obf_share="direct_ptycho_share",
@@ -57,7 +66,7 @@ def validate(settings):
     values = DEFAULTS | settings
     for key in ("enabled", "flip_cols", "subtract_frame_mean", "phase_flip", "dc_correct",
                 "normalize", "coverage", "band_limit", "save_passes", "compute_direct_ptycho",
-                "precompute_direct_ptycho_weights"):
+                "precompute_direct_ptycho_weights", "higher_orders"):
         if type(values[key]) is not bool:
             raise ValueError(f"parallax.{key} must be true or false")
     required = ("energy", "semiangle", "angular_sampling", "scan_sampling", "defocus", "rotation")
@@ -65,7 +74,8 @@ def validate(settings):
         missing = [key for key in required if values[key] is None]
         if missing:
             raise ValueError("parallax requires acquisition settings: " + ", ".join(missing))
-    for key in (*required, "rotation_prior", "c12", "phi12", "lowpass", "highpass", "pass_average", "live_every"):
+    for key in (*required, "rotation_prior", "c12", "phi12", *HIGHER_ORDERS, "lowpass", "highpass",
+                "pass_average", "live_every"):
         value = values[key]
         if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
             raise ValueError(f"parallax.{key} must be finite")
@@ -110,8 +120,8 @@ def validate(settings):
         raise ValueError("parallax.autotune must be off, measure or follow")
     params = values["autotune_params"]
     if (not isinstance(params, (list, tuple)) or not params
-            or set(params) - {"c10", "c12", "rotation"} or len(set(params)) != len(params)):
-        raise ValueError("parallax.autotune_params: some of c10, c12, rotation")
+            or set(params) - set(AUTOTUNE_PARAMS) or len(set(params)) != len(params)):
+        raise ValueError("parallax.autotune_params: some of " + ", ".join(AUTOTUNE_PARAMS))
     share = values["autotune_share"]
     if type(share) not in (int, float) or not 0 < share <= 1:
         raise ValueError("parallax.autotune_share must be in (0, 1]")

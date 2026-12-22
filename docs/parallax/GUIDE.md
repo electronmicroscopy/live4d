@@ -63,11 +63,14 @@ matches the data only with `defocus` and `c12` negated. If that is what the imag
 the defocus sign convention rather than keeping both.
 
 `python -m live4d.parallax.tools.calibrate` measures `center`, `flip_cols`, `rotation`,
-`defocus`, `c12`/`phi12` and, if not given, `angular_sampling` from one recorded scan, and
+`defocus`, `c12`/`phi12`, if not given `angular_sampling`, and, when its transfer fit is valid,
+`c21`/`phi21`, `c23`/`phi23` and `c30` (with `higher_orders: true`) from one recorded scan, and
 writes them as these settings ([commissioning](GETTING_STARTED.md#commissioning-calibrate-once-per-configuration)).
+`--quadratic` skips the transfer fit.
 
 Other parallax settings include `center: [row, col]` (default: frame center), `c12`
-(Å), `phi12` (degrees), `upsampling`, `flip_cols`, `detector_layout`,
+(Å), `phi12` (degrees), the [higher-order aberrations](#higher-order-aberrations) `c21`, `c23`,
+`c30` (Å) and `phi21`, `phi23` (degrees), `upsampling`, `flip_cols`, `detector_layout`,
 `subtract_frame_mean` (false), `phase_flip`, `dc_correct`, `normalize`, `coverage`,
 `lowpass`, `highpass`, `butterworth_order`, `suppress_nyquist: auto|on|off`, and
 `band_limit`. Filters are readout operations. `upsampling` is any number from 1 to 64: a
@@ -217,7 +220,45 @@ lattice at least as well. It whitens the noise up to the band and transfers litt
 frequencies, and a low-pass of about 1.5 Å in the viewer suits it. Within a probe's width of the
 scan edges direct ptychography differs from parallax, since its canvas does not wrap. It uses
 parallax's bright-field pixels, so the soft edge of the aperture beyond the semiangle is left out.
-Like parallax it models C10 and C12 only, with an analytic probe and no partial coherence.
+Its probe is analytic, with no partial coherence. It has C10 and C12, and C21, C23 and C30 when
+they are set.
+
+### Higher-order aberrations
+
+`c21`/`phi21` (axial coma), `c23`/`phi23` (threefold astigmatism) and `c30` (spherical
+aberration) are corrected by direct ptychography only. Their units are Å for the magnitudes and
+degrees for the angles, and the default is 0. Parallax stays quadratic: its shifts, image and
+phase flip use C10 and C12 alone.
+
+**`defocus` keeps its meaning.** It is the best quadratic fit, which the shifts measure and
+parallax uses. With C30 that is the defocus on the axis plus b·C30. Here b = Σα⁴/Σα² over the
+shift fit's bright-field groups, which is (2/3)·α² for a uniform disk out to α. Direct
+ptychography's probe takes C10 = `defocus` − b·C30. Changing C30 therefore moves neither the
+parallax image nor its focus.
+
+**Scale.** At 200 kV and 30 mrad, one radian at the aperture's edge is about 444 Å of C21 or C23,
+or 2 µm of C30. In a corrector's notation, A1 = C12, B2 = C21/3, A2 = C23 and C3 = C30.
+
+**Quadratic by default.** Without `higher_orders` (the viewer's "higher orders" switch) the
+viewer shows the quadratic sliders and autotune fits the shifts alone. With it, or once a value
+is set, the viewer shows the higher orders' sliders; with it, autotune also fits them.
+
+**In the viewer** (with `accumulate: latest`):
+- C21 and C23 are each two Cartesian sliders, like C12: C21 (cos φ21, sin φ21) and
+  C23 (cos 3φ23, sin 3φ23). C30 has one slider, in µm.
+- They show with the "higher orders" switch or once one is set: nothing applied is hidden.
+  Switching the higher orders off keeps the values set.
+- Each slider spans three radians at the aperture's edge, or three times its value.
+- A change to these alone leaves the parallax image as it is. Direct ptychography then rebuilds
+  its weights, as after a C10 change.
+
+**Measuring them:**
+- `tools/calibrate` measures them offline (not with `--quadratic`). With a valid fit it writes
+  them and `higher_orders: true`.
+- Autotune measures them live with `higher_orders` ([the transfer fit](#the-transfer-fit)).
+
+Both need a thin specimen. They work best in focus at a fine step; defocused coarse steps also
+work on amorphous films, particles and thin crystals ([validation](VALIDATION.md)).
 
 ## Live aberration fitting (autotune)
 
@@ -235,8 +276,9 @@ reconstruction uses.
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `autotune` | `off` | `measure`: the snapshots carry the fit (the median of the last three valid fits ± its error, the rms residual, validity and age), shown beside the viewer's sliders. `follow`: a valid fit that moved past its threshold is also applied, through the same queue as the viewer's requests. The viewer's "fit aberrations" and "apply fit" switches change it at run time. |
-| `autotune_params` | `[c10, c12, rotation]` | What `follow` may apply (`c12` is C12 with φ12). |
+| `autotune` | `off` | `measure`: the snapshots carry the fit (the median of the last three valid fits ± its error, the rms residual, validity and age), shown beside the viewer's sliders. `follow`: a valid fit that moved past its threshold is also applied, through the same queue as the viewer's requests, and the sliders move to it. The viewer's "fit aberrations" and "apply fit" switches change it at run time. |
+| `higher_orders` | `false` | Also run [the transfer fit](#the-transfer-fit) of C21, C23 and C30, and show their sliders. The viewer's "higher orders" switch changes it at run time. |
+| `autotune_params` | all: `[c10, c12, rotation, c21, c23, c30]` | What `follow` may apply, of what is fitted (`c12` is C12 with φ12; `c21`, `c23` and `c30`, each with its angle, with `higher_orders`). |
 | `autotune_every` | `2.0` | Seconds between the starts of two fits. |
 | `autotune_rows` | `0` | `0`: fit the whole field. N: fit the N most recently written rows of one pass. It follows the microscope faster, but sees only that part of the field. |
 | `autotune_share` | `0.25` | The share of the parallax branch's time the fit may take, as `direct_ptycho_share`. |
@@ -245,7 +287,8 @@ reconstruction uses.
 use:
 - C10 by max(¼ λ/α², 2σ);
 - the rotation by max(0.1°, 2σ);
-- C12 by max(2 Å, 2σ).
+- C12 by max(2 Å, 2σ);
+- C21, C23 and C30 by max(0.2 rad at the aperture's edge, 2σ), after a valid transfer fit.
 
 A fit more than four times a threshold from the median restarts the median: the microscope
 changed. A geometry change by hand (a slider) turns `follow` back into `measure`.
@@ -263,10 +306,38 @@ binned.
 
 Like direct ptychography's tracker, autotune has no thread. The sink steps it after the batches, in
 units of a few ms (a chunk of positions, one shift iteration, the fit), with its own share and
-credit and the same load scaling. At most one of autotune and direct ptychography steps per batch,
+credit and the same load scaling. A step that runs past its budget is paid back from the next ones,
+up to 0.1 s, so each follower keeps to its share on average. At most one of autotune and direct ptychography steps per batch,
 autotune first. The service-mode tick steps both between scans. A fit of the whole binned 256² Gd₂O₃
 field takes about 33 ms of work on an A40. Each application in `follow` re-renders the frames held
 and restarts direct ptychography's coverage.
+
+### The transfer fit
+
+With `higher_orders`, each fit of a whole region (the field, or `autotune_rows`) also fits the
+direct ptychography transfer of the frames it reads, as `tools/calibrate` does. Switching it on
+or off at run time drops the fit under way, and the next starts at once; switching it off also
+clears its values beside the sliders. That fit gives every aberration up to C30, with stated errors and a
+validity of its own. On the first pass, fits of the rows held so far use the shifts alone: a
+transfer fit there would be slow and, on a small field, biased by the scan's tapered edges.
+- **Beside the sliders:** the median of the last three valid transfer fits ± its stated error,
+  with the share of the signal the model explains.
+- **When the shift fit is not valid** (in focus, most crystals) and the transfer fit is valid,
+  the transfer fit also gives C10, C12 and the rotation. Its C10 is then the quadratic value
+  C10 + b·C30, as the shifts would measure it, and the fit is marked "from the transfer fit".
+- **When the transfer fit is not valid,** it changes nothing, so values set earlier survive
+  focusing.
+- **Applying C21, C23 or C30 alone** leaves the parallax image as it is and rebuilds direct
+  ptychography's weights.
+- **Cost**, on the binned 256² Gd₂O₃ field on an A40:
+  - A fit that starts from the last one is about 0.4 s of work: 42 solves of 4–11 ms each.
+  - One from scratch is about 2.3 s: some 220 solves, plus the first call's setup.
+  - The first transfer fit in a process compiles its GPU kernels, so two of its units take
+    0.4–0.6 s each. The first shift fit's first iteration also takes about 1 s.
+  - At the default share (0.25) and 120 kHz, the first transfer fit came 5 s after the first
+    shift fit, and later fits came every 2 s.
+  - While direct ptychography builds its weights, both shares are scaled down and the first fit
+    takes longer. A larger `autotune_share` fits faster.
 
 ## Shadow-montage conventions
 

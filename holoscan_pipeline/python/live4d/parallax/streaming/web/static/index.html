@@ -10,14 +10,14 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
              font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; }
-body { display: grid; grid-template-columns: 320px minmax(0, 1fr); }
-body.has-telemetry { grid-template-columns: 320px minmax(0, 1fr) 360px; }
+body { display: grid; grid-template-columns: 400px minmax(0, 1fr); }
+body.has-telemetry { grid-template-columns: 400px minmax(0, 1fr) 360px; }
 #telemetry-panel { border-right: 0; border-left: 1px solid var(--border); min-width: 0; }
 #telemetry-values .row { align-items: baseline; justify-content: space-between; }
 #telemetry-values .row > label { color: var(--muted); }
 #telemetry-values .row > span { text-align: right; }
 @media (max-width: 1100px) {
-  body.has-telemetry { grid-template-columns: 280px minmax(180px, 1fr) 300px; }
+  body.has-telemetry { grid-template-columns: 360px minmax(180px, 1fr) 300px; }
 }
 aside { overflow-y: auto; scrollbar-gutter: stable; border-right: 1px solid var(--border); padding: 8px 12px 16px;
         background: var(--side); }
@@ -26,15 +26,19 @@ aside { overflow-y: auto; scrollbar-gutter: stable; border-right: 1px solid var(
 aside summary { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
                 margin: 10px 0 4px; cursor: pointer; user-select: none; }
 aside summary:hover { color: var(--fg); }
-.tune input[type=range] { flex: 1; width: auto; }
-.tune input[type=number] { width: 72px; }
-.tune .fitval { font-size: 11px; color: var(--muted); min-width: 7.5em; text-align: right; white-space: nowrap; }
-.tune .fitval.valid { color: var(--fg); }
-.tune > label:first-child { flex: none; width: 62px; }
 .row { display: flex; align-items: center; gap: 6px; margin: 5px 0; }
 .row > label:first-child { flex: 1; }
 .row input[type=range] { width: 120px; }
 .row output { width: 54px; text-align: right; }
+/* a setting: name, slider, value, unit and, while autotune runs, its fit; fixed columns so the rows line up */
+.row.tune > label:first-child { flex: none; width: 62px; white-space: nowrap; }
+.row.tune input[type=range] { flex: 1; width: auto; min-width: 0; }
+.row.tune input[type=number] { width: 66px; }
+.tune > span.muted { flex: none; width: 1.3em; }
+.tune .fitval { display: none; font-size: 11px; color: var(--muted); text-align: right; white-space: nowrap; }
+#tuneparams.fitting .fitval { display: block; flex: none; min-width: 17ch; }
+.tune .fitval.valid { color: var(--fg); }
+#moderow, #switches { flex-wrap: wrap; }
 input[type=number] { width: 84px; background: var(--field); color: var(--fg); border: 1px solid var(--border);
                      border-radius: 3px; padding: 2px 4px; font: inherit; }
 select, button { background: var(--field); color: var(--fg); border: 1px solid var(--border); border-radius: 3px;
@@ -674,13 +678,16 @@ function updateMeta() {
 // the live fit of the geometry (parallax.autotune): its value ± σ beside each slider
 function showFit(m) {
   const a = m.autotune, fit = a && a.fit;
+  $("tuneparams").classList.toggle("fitting", !!(a && (a.mode !== "off" || fit)));   // a column for the fits
+  if (a && T.state && T.applied !== undefined && a.applied !== T.applied) fetchTune();  // a fit applied: the sliders move
+  if (a) T.applied = a.applied;
   for (const el of document.querySelectorAll("[data-fit]")) {
     const f = fit && fit[el.dataset.fit], d = DIGITS[el.dataset.fit] ?? 2;
     el.textContent = f ? `fit ${f.value.toFixed(d)} ± ${f.sigma.toFixed(d)}` : "";
-    el.classList.toggle("valid", !!(f && a.valid));
+    el.classList.toggle("valid", !!(f && (f.valid ?? a.valid)));   // the higher orders: their own fit
     el.title = !a ? "" : [
       a.mode === "follow" ? "autotune: follow (applied past a threshold)" : `autotune: ${a.mode}`,
-      f ? `median of the last ${a.n} valid fits, rms ${a.rms_px} scan px, rows ${a.rows[0]}–${a.rows[1]}` : "no valid fit yet",
+      f && f.note ? f.note : f ? `median of the last ${a.n} valid fits, rms ${a.rms_px} scan px, rows ${a.rows[0]}–${a.rows[1]}` : "no valid fit yet",
       a.valid === false ? `last fit not valid: ${(a.reasons || []).join("; ")}` : "",
       "autotune_age_s" in m ? `last fit ${m.autotune_age_s.toFixed(0)} s ago` : "",
       a.fit_s !== undefined ? `${(1000 * a.fit_s).toFixed(0)} ms of work` : "",
@@ -968,18 +975,25 @@ function stopRecording() {
 }
 // ── live control of the reconstruction (run.py --viewer-port) ──────────────────
 const T = {state: null, loaded: false, timer: null, pending: {}};
-const DIGITS = {c10: 1, rotation: 2, c12a: 1, c12b: 1};
+const DIGITS = {c10: 1, rotation: 2, c12a: 1, c12b: 1, c21a: 0, c21b: 0, c23a: 0, c23b: 0, c30: 2};
 function showControl(st) {
   if (!st.control || T.loaded) return;
   T.loaded = true; $("sec-tune").hidden = false;
   fetch("params").then((r) => r.json()).then((p) => { T.state = p; buildTune(); }).catch(() => {});
 }
+function fetchTune() {                            // the values the pipeline uses now
+  fetch("params").then((r) => r.json()).then((s) => { T.state = s; refreshTune(); }).catch(() => {});
+}
+const shownParams = (st) => st.params.filter((p) => !p.hidden).map((p) => p.name).join();
 function buildTune() {
   const box = $("tuneparams"); box.innerHTML = "";
+  T.shown = shownParams(T.state);
   for (const prm of T.state.params) {
+    if (prm.hidden) continue;                     // e.g. the higher orders, until switched on
     const init = T.state.initial[prm.name], row = document.createElement("div");
     row.className = "row tune";
-    row.innerHTML = `<label title="${prm.label} (${prm.unit}); from the command line: ${init}">${prm.label}</label>` +
+    const tip = `${prm.title || `${prm.label} (${prm.unit})`}; from the command line: ${init}`;
+    row.innerHTML = `<label title="${tip}">${prm.label}</label>` +
       `<input type="range" min="${init - prm.span}" max="${init + prm.span}" step="${prm.step}">` +
       `<input type="number" step="${prm.step}"><span class="muted">${prm.unit}</span>` +
       `<span class="fitval mono" data-fit="${prm.name}"></span>`;
@@ -1001,10 +1015,12 @@ function buildTune() {
   }
   $("moderow").style.display = T.state.modes.length || sw.children.length ? "flex" : "none";
   sel.style.display = T.state.modes.length ? "" : "none";
+  updateMeta();                                   // the new rows' fits and dots, without waiting
   refreshTune();
 }
 function refreshTune() {                          // show the values the pipeline now uses
   const st = T.state; if (!st) return;
+  if (shownParams(st) !== T.shown) { buildTune(); return; }   // sliders shown or hidden
   for (const prm of st.params) for (const el of $("tuneparams").querySelectorAll(`input[data-name="${prm.name}"]`)) {
     if (document.activeElement === el) continue;
     el.value = el.type === "number" ? (+prm.value).toFixed(DIGITS[prm.name] ?? 2) : prm.value;
@@ -1031,8 +1047,7 @@ function sendTune(changes) {
       const st = await r.json();
       if (r.ok) { T.state = st; refreshTune(); } else $("tunenote").textContent = st.error || "refused";
       if (r.ok && (st.note || "").startsWith("Tuning queued"))     // applied by the next callback:
-        setTimeout(() => fetch("params").then((q) => q.json())        // then show what it did
-          .then((s) => { T.state = s; refreshTune(); }).catch(() => {}), 400);
+        setTimeout(fetchTune, 400);                                   // then show what it did
     } catch (err) { $("tunenote").textContent = `${err}`; }
   }, 200);
 }

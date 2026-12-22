@@ -1,11 +1,225 @@
 # Validation records
 
+## Higher-order aberrations: live tuning through direct ptychography, 2026-12-22
+
+C21, C23 and C30 as settings (`c21`, `phi21`, `c23`, `phi23`, `c30`) that only direct
+ptychography uses:
+- `calibrate` writes them from a valid transfer fit, and `simulate_4dstem` prints them as flags.
+- The viewer has sliders for them with `accumulate: latest`, shown with `higher_orders` or a
+  value set.
+- Autotune runs the transfer fit live with `higher_orders` ([the options](#the-options-quadratic-by-default)).
+  The runs after that section came before it, and asked for the transfer fit by putting `c21`,
+  `c23` and `c30` in `autotune_params`.
+
+Parallax stays quadratic: `defocus` is still the shifts' best quadratic fit. Direct ptychography's
+probe takes C10 − b·C30 from it, with b ≈ ⅔α² from the bright-field groups.
+
+### The options: quadratic by default
+
+After review, the higher orders became one setting, `higher_orders` (`--higher-orders`, the
+viewer's "higher orders" switch), off by default:
+- **Off:** the viewer shows the quadratic sliders, unless one of the higher orders is set, and
+  autotune fits the shifts alone.
+- **On:** the viewer shows the five higher-order sliders, and autotune adds the transfer fit.
+  The switch works at run time: the tracker builds the transfer fit's plan when it is switched
+  on and drops the fit under way.
+- **`autotune_params`** now says only what follow applies, of what is fitted. Its default is all
+  six terms.
+- **`calibrate --quadratic`** skips the transfer fit. A valid transfer fit writes
+  `higher_orders: true` with its values.
+- **The viewer's sliders move when autotune applies a fit.** Before, they kept the old values until
+  the page was reloaded. The sidebar is 400 px wide, with one row per parameter.
+
+**Correctness.**
+- **jupiter** (the image, CUDA, A40s): every test in `tests/` and `tests/parallax/`, in parallel
+  groups: 529 passed, 47 skipped, 0 failed.
+- **Mac (CPU):** settings, viewer and live control (104 passed), the new autotune and
+  `--quadratic` tests and the calibrate tool's tests at both sizes.
+
+The new checks:
+- **Settings:** the defaults, and a `higher_orders` that is not true or false is refused.
+- **Live control:** the sliders are listed hidden until the switch or a value shows them, and a
+  reset restores the values and the switch. The switch needs `accumulate: latest`, and the flags
+  carry it.
+- **Autotune:** by default a fit of the whole field runs no transfer fit, whatever
+  `autotune_params` lists. Switching the higher orders on drops the fit under way and starts the
+  next one at once; switching them off clears the transfer fit's results.
+- **`calibrate --quadratic`:** the same geometry as without it, with no transfer fit (under
+  10 ms), no C21, C23 or C30 in the settings, and a report, header and flags that say so.
+
+**The viewer** (a smoke test), on the defocused simulated film: an offline replay on an A40 with
+the default settings and autotune following, one page in headless Chrome, never reloaded.
+1. With the default settings, the page showed four sliders, and follow had applied the shifts'
+   C10, C12 and the rotation.
+2. "higher orders" on: the five sliders appeared, the quadratic rows kept their fits.
+3. 2.7–3.5 s later (three runs), follow had applied C21 (755, −631) Å, C23 (−515, 298) Å and
+   C30 5.20 µm, and the sliders had moved to them.
+4. "higher orders" off: the sliders stayed, as the values are set, and their fits cleared.
+
+**Stress at 120,000 fps**, as below: 96×96 at 2×2, the r02 recording looped 55 times as one series
+after a one-pass warm-up, paced over one ZMQ connection, autotune following from the detuned YAML.
+
+| Settings | Frames processed | Missing | Delivered | Autotune | Direct ptychography | Host RSS | GPU memory |
+| --- | ---: | ---: | ---: | --- | --- | --- | --- |
+| default (quadratic) | 3,604,480 | 0, 0 gaps | 120,008.5 fps | 47 fits, 2 applied | live, 100%; 0.5–0.98 | 1,868.4 → 1,868.6 MiB | 4,523–4,527 MiB |
+| `higher_orders: true` | 3,604,480 | 0, 0 gaps | 120,014.5 fps | 19 fits, 3 applied: C21 (345, −439) Å, C23 (−273, 136) Å, C30 8.82 µm | live, 100%; 0.25–0.5 | 2,049.3 → 2,049.9 MiB | 5,007–5,011 MiB |
+
+Both receivers exited with 0. The default run matches the quadratic run below (46 fits, 2
+applied): with all six terms in `autotune_params` it runs no transfer fit. The higher orders
+applied the values of the runs below. Not measured: daqsim, unbinned (192²) throughput, RDMA
+(jupiter has no verbs device), and a browser attached during the stress runs.
+
+Reproducing, on jupiter in `~/live4d-validation/hoa`: `stress_options.sh` runs both, with
+`stress_quad.yaml` and `stress_hoa2.yaml`. `shots/sequence.mjs` with `shots/steps_options.json`
+drives the page.
+
+### Correctness
+
+- **Mac (CPU):** `tests/parallax` and `tests/test_pipeline_settings.py` in six parts: 465 passed,
+  8 skipped, 2 failed, of 475.
+  - `test_resource_sampler_handles_unsupported_gpu` needs `/proc`, which macOS lacks.
+  - `test_runner_viewer_tunes_a_replay_and_saves_it` hung once: its replay did not exit within
+    60 s of Ctrl-C, under the six-way load. Its checks had passed, and it passes alone (1.4 s).
+    The same sequence then ran 480 times, 12 at a time, without a hang. The code on the hung path
+    (`offline.py`, `ParallaxRuntime.close`) is unchanged here, and the cause is not known.
+- **jupiter (the image, CUDA, an A40):** every test in `tests/` and `tests/parallax/`, in
+  parallel groups: 524 passed, 47 skipped, 0 failed.
+
+The new checks:
+- **Settings and flags:** defaults, bad values (NaN, infinite, a string, an unknown parameter),
+  degrees to radians, and the CLI reference.
+- **Parallax untouched:** changing only the higher orders through the viewer leaves the image
+  and the shifts bit-identical and re-renders nothing. The coefficients, `tuned_flags` and the
+  snapshot's metadata carry the new values, and a C10 change still re-renders.
+- **The probe:** C10 − b·C30 with 0.3α² < b < ⅔α². A change of any one term makes a new setup,
+  so the weights are rebuilt.
+- **Direct ptychography undoes them**, on a film simulated with C21, C23 and C30, in focus with a
+  0.5 Å step and at −2,000 Å with a 2 Å step:
+  - with the full χ, the image correlates with the film's phase over 0.6, within 0.02 of the
+    correlation on frames simulated without them;
+  - that is at least 0.1 more than with C10 and C12 alone.
+- **Live retunes:** the tracker follows the higher orders alone and gets the expected image.
+  Offline replay with the five flags saves the expected image.
+- **Autotune follow** on simulated scans, at −600 Å with a 1.5 Å step and in focus at 0.5 Å:
+  - it applies C21, C23 and C30 within 0.4 rad at the aperture's edge, and C10 within a quarter
+    of a depth of field of the quadratic value;
+  - in focus, where the shifts are not valid, C10, C12 and the rotation come from the transfer fit.
+- **Partial regions:** a fit of the rows held so far runs no transfer fit.
+- **The sink:** a step past its budget is paid back from the next ones, up to 0.1 s.
+- **`calibrate`** writes C21, C23 and C30 only from a valid fit. `simulate_4dstem`'s flags carry
+  them, on two detector layouts.
+
+### A scheduling finding, fixed
+
+The first replay through daqsim, of r02 eight times at 40 kHz with the higher orders on, dropped
+8,391 of 524,288 frames in 5 gaps. The quadratic run dropped none.
+
+Timing every follower step (`time_steps.py`) found two causes:
+- **Queued GPU work:** the transfer fit's spectrum chunks did not synchronise, so one step could
+  queue all of them: 420–770 ms of GPU work charged to a single step.
+- **Free overruns:** the sink reset a follower's credit to zero after each step. A step that
+  overran was never charged, so autotune took several times its share.
+
+The fixes:
+- autotune synchronises after each chunk and solve;
+- the sink carries an overrun forward as debt, capped at 0.1 s;
+- the transfer fit runs only on whole regions. A first fit on the rows held so far had applied
+  C21 ≈ 1,340 Å against 557 Å from the whole field.
+
+Timed again after the fixes, over r02 sixteen times at 40 kHz (2,048 batches), only the first
+fit's first units ran long:
+- the first shift iteration, 0.94 s, as without the higher orders (0.97 s);
+- the transfer fit's first spectrum chunk (0.38 s) and first solve (0.60 s), which compile their
+  GPU kernels. The image cannot write torch's kernel cache, so each process compiles them again.
+
+Every later autotune unit took under 85 ms; three took over 50 ms. Batches over 50 ms: 20, of
+which 11 were direct ptychography filling its image, which takes up to 0.5 s a unit, as before.
+
+### Through daqsim
+
+Live4D in service mode with `upsampling: 2`, `accumulate: latest`, direct ptychography computed
+with its weights precomputed, and autotune following every second. No viewer.
+
+The YAML was detuned as on 2026-11-28: C10 −200 Å, rotation 4.0°, no C12, no higher orders. The
+frames were the binned Gd₂O₃ r02, 96×96 at 2×2.
+
+| Run | Frames processed | Dropped, gaps | Delivered | Autotune | Direct ptychography |
+| --- | ---: | --- | ---: | --- | --- |
+| quadratic, r02 ×8, before the fixes | 524,288 | 0, 0 | 40.0 kfps | 13 fits, 2 applied | live; weights in 3.1 s |
+| higher orders, the same, before the fixes | 515,897 | 8,391 dropped by daqsim, 5 gaps | 39.4 kfps | 4 fits, 3 applied | still building at the end |
+| quadratic, with the debt (the other fixes do not reach it) | 524,288 | 0, 0 | 40.0 kfps | 12 fits, 2 applied | live; weights in 2.7 s |
+| higher orders, with the debt and the syncs | 524,288 | 0, 0 | 40.0 kfps | 1 fit, of rows 0–26, applying C21 ≈ 1,340 Å | still building at the end |
+| higher orders, after all three fixes | 524,288 | 0, 0 | 39.8 kfps | 1 fit, of rows 0–34, from the shifts | filling, 97% covered |
+| higher orders, r02 ×24, after all three | 1,572,864 | 0, 0 | 40,000.8 fps | 15 fits, 3 applied | live from 20.7 s, 100% covered |
+
+In the 24-pass run:
+- **2.6 s after the source started:** the first fit, of the rows held so far, applied C10, C12
+  and the rotation.
+- **14.7 s:** the first fit of the whole field applied C21 (345, −439) Å, C23 (−273, 136) Å and
+  C30 8.82 µm. It read frames 10 s old.
+- **16.7 s:** a refinement of C10 to −352.8 Å, against −353 Å from `calibrate`.
+- **After that:** warm fits came every 1.9 s, with 0.47 s of work each (42 solves).
+
+Direct ptychography's weights were ready at 9.7 s and rebuilt at 14.7 s for the higher orders.
+Host memory (2,062.6 MiB) and GPU memory (5,393–5,395 MiB) were flat from 22 s to the end.
+
+The eight-pass run was too short for a fit of the whole field, which took longer than the series.
+
+### Stress at 120,000 fps
+
+96×96 frames at 2×2 binning; BF/ADF; parallax `latest` at ×2; autotune following from the
+detuned YAML; direct ptychography with its weights precomputed; batch 512, queue depth 4; one ZMQ
+connection; no viewer. The paced sender sent r02 looped 55 times as one series, 3,604,480 frames,
+after a one-pass warm-up that is excluded.
+
+| Source and autotune | Frames processed | Missing | Delivered | Autotune | Direct ptychography | Host RSS | GPU memory |
+| --- | ---: | ---: | ---: | --- | --- | --- | --- |
+| paced, quadratic, before the fixes | 3,604,480 | 0, 0 gaps | 119,971 fps | 49 fits, 2 applied | live; share scaled 0.5–0.98 | 1,870.5 → 1,870.6 MiB | 4,615 MiB |
+| paced, quadratic, after | 3,604,480 | 0, 0 gaps | 119,991.5 fps | 46 fits, 2 applied | live; 0.5–0.98 | 1,869.2 → 1,869.3 MiB | 4,525–4,527 MiB |
+| paced, higher orders, before | 3,604,480 | 0, 0 gaps | 120,012 fps | 23 fits, 3 applied | live; down to 0.06 | 2,041.7 → 2,041.9 MiB | 4,889–4,893 MiB |
+| paced, higher orders, after | 3,604,480 | 0, 0 gaps | 120,018.5 fps | 24 fits, 3 applied; the higher orders 5.0 s after the first application | live, 100%; 0.25–0.76 | 2,068.7 → 2,068.9 MiB | 5,009 MiB |
+| daqsim zeros at 8.334 µs, higher orders, after | 3,600,000 | 0, 0 gaps; daqsim dropped 0 | 119,998.8 fps (daqsim 119,990) | 29 fits, all not valid ("no contrast") | | | |
+
+Every series completed, and every receiver exited with 0. The paced sender blocks rather than
+drops, so these runs show that the receiver kept up. They do not show that daqsim would have.
+
+The values applied at 120 kHz were those applied through daqsim. They agree with Phase 1's
+`calibrate` on the same recordings: C21 559–745 Å, C23 292–310 Å, C30 8.8–9.6 µm.
+
+daqsim kept up with zeros at 120 kHz this time. On 2026-11-28 it reached 107.2 kfps and dropped
+323,718 frames, with autotune on or off. These runs do not show why.
+
+**Not measured:** unbinned (192²) throughput, RDMA (jupiter has no verbs device), a real DCU, and
+a browser attached to the viewer.
+
+### Caveats
+
+- **Large stated errors on Gd₂O₃:** about 196 Å for each component of C21 and C23, or 0.45 rad
+  at the edge. The fit explains 28% of the signal above shot noise. The values agree across fits
+  and with `calibrate`, but a correction this uncertain may not sharpen the image.
+- **Slow first fit:** the first fit of the whole field comes 5–12 s after the first application,
+  depending on the frame rate and on direct ptychography building at the same time. A larger
+  `autotune_share` shortens it.
+- **Crystals:** on crystals, C10 from the transfer fit and from the shifts can differ (Phase 1).
+  Follow takes C10 from the shifts whenever they are valid.
+
+### Reproducing
+
+On jupiter, in `~/live4d-validation/hoa`:
+- `build.sh hoa` builds the working tree (rsynced to `~/git-repos/live4d-hoa`) into `build-hoa`,
+  and `in_build.sh` runs a command in the image on that build.
+- `suite.sh hoa` and `cal_split.sh hoa 8` run the suite.
+- `run_paced_build.sh` with `LIVE_APP=live_app_hoa.py` runs the paced stress. `run_live_build.sh`
+  runs daqsim (`make_series.sh` writes its series) with `stress_quad.yaml` or `stress_hoa.yaml`.
+- `summarize.py` reads a run; `time_steps.py` and `time_solves.py` time the follower steps and
+  the transfer fit's solves.
+
 ## Higher-order aberrations: the transfer fit, 2026-12-22
 
 The fit of the direct ptychography transfer (`algorithms/direct_ptycho/aberrations.py`), which
 `tools/calibrate` runs after the shift fit: C10, C12, C21, C23, C30 and the rotation, with errors
 and a verdict of their own, and its check of the shift fit (`calibration.contradiction`). Live
-tuning is a later step: autotune's transfer fit is off, and no setting reaches it yet.
+tuning came next (the entry above).
 
 **Setup:**
 - **Simulation:** abTEM 1.1.0 with CuPy 14.2 on jupiter's two A40s, under the home directory
@@ -117,8 +331,8 @@ The 2026-11-03 Gd₂O₃ recordings: 256² positions at 1.976 Å, 30 mrad, 200 k
   Check the scan axes on real data.
 - **Repeating scans:** the gate's scans repeat, like the tests'. Real scans do not, so their edges
   add a leakage the gate does not measure.
-- **Not stress-tested:** the live path is unchanged with the default settings. The 120,000 fps
-  stress run comes with live tuning.
+- **Not stress-tested here:** the live path is unchanged with the default settings. The stress
+  runs with live tuning are in the next entry up.
 - **Not checked against an instrument:** the corrector notation (C1, A1, B2, A2, C3).
 
 ### Reproducing

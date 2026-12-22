@@ -135,6 +135,13 @@ def test_recovers_the_higher_orders(det, layout, untapered):
     assert h["c10_quadratic"] == pytest.approx(h["c10"] + b * h["c30"])
     assert cal.geometry["c10"] == pytest.approx(h["c10_quadratic"], rel=0.03)
     assert cal.verdict["valid"], cal.verdict["reasons"]
+    settings, flags = cal.settings(), cal.flags()          # written for direct ptychography
+    assert settings["c21"] == pytest.approx(h["c21"], abs=0.1) and settings["c30"] == pytest.approx(
+        h["c30"], abs=10) and settings["phi23"] == pytest.approx(h["phi23_deg"], abs=0.01)
+    assert settings["defocus"] == pytest.approx(cal.c10, abs=0.1)    # the quadratic fit
+    assert f"--c21={h['c21']:.0f}" in flags and any(f.startswith("--c30=") for f in flags)
+    from live4d.parallax.settings import validate
+    validate(settings)
 
 
 def test_shifts_the_transfer_contradicts_are_not_valid():
@@ -178,6 +185,9 @@ def test_higher_orders_with_shot_noise_are_right_or_not_valid(c10):
         stated = _edge_phase(p.semiangle, p.energy)
         for term, phase in stated.items():
             assert off[term] < min(3 * h["error"][term] * phase + 0.1, 0.6), term
+    else:                                                  # nothing written for them
+        assert not {"c21", "c23", "c30"} & set(cal.settings())
+        assert not any(f.startswith(("--c21", "--c30")) for f in cal.flags())
 
 
 def test_aberration_surface_and_its_differences():
@@ -410,6 +420,37 @@ def test_tool_recovers_the_geometry_at_both_sizes(tmp_path, det):
     assert par["enabled"] and par["flip_cols"] and par["defocus"] == pytest.approx(g["c10"], abs=0.1)
     assert par["c12"] == pytest.approx(g["c12"], abs=0.1)
     assert (tmp_path / "cal" / "calibration.json").exists()
+
+
+def test_tool_quadratic_skips_the_transfer_fit(tmp_path):
+    """--quadratic: the same shift fit without the transfer fit, whose tiles are not read; no
+    C21, C23 or C30 and no `higher_orders` in the settings, and a report, a header and a plot that
+    say so. Without it a valid transfer fit also sets `higher_orders`."""
+    import yaml
+
+    from live4d.parallax.settings import validate
+    from live4d.parallax.tools import calibrate as tool
+
+    p, meta, path = _sim_npy(tmp_path, 96)
+    full = tool.main(_tool_argv(p, meta, path, tmp_path / "full", "--rotation-prior", str(ROT)))
+    quad = tool.main(_tool_argv(p, meta, path, tmp_path / "quad", "--rotation-prior", str(ROT),
+                                "--quadratic"))
+    assert quad.verdict["valid"], quad.verdict
+    assert quad.higher_orders == {} and quad.loss["with_higher_orders"] is None
+    for key in ("c10", "c12", "phi12_deg", "rotation_deg", "flip_cols"):
+        assert quad.geometry[key] == pytest.approx(full.geometry[key], rel=1e-6, abs=1e-6), key
+    assert quad.timings["transfer_fit_s"] < 0.01 < full.timings["transfer_fit_s"]
+    text = (tmp_path / "quad" / "calibration.yaml").read_text()
+    assert "C21, C23 and C30: not fitted (--quadratic)" in text
+    assert "c21/c23/c30 are not written: not fitted (--quadratic)." in text
+    par = validate(yaml.safe_load(text)["parallax"])
+    assert par["enabled"] and par["c21"] is None and par["c30"] is None
+    assert par["higher_orders"] is False
+    assert "--higher-orders" not in quad.flags() and "--c21" not in " ".join(quad.flags())
+    full_par = yaml.safe_load((tmp_path / "full" / "calibration.yaml").read_text())["parallax"]
+    assert full_par.get("higher_orders", False) is bool(full.higher_settings())
+    assert ("--higher-orders" in full.flags()) is bool(full.higher_settings())
+    assert any("not fitted" in line for line in tool.report(quad))
 
 
 def _sim_grid(p):

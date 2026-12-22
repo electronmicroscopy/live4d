@@ -11,9 +11,19 @@ the reconstruction uses, and no feedback runs through it.
 
 - **measure:** each fit (± its bootstrap error, rms, validity and age) goes into the snapshot
   metadata; the viewer shows it beside the sliders.
-- **follow:** a valid fit (the median of the last three) that moved past a threshold from the
-  geometry in use is applied through the same path as the viewer's requests (`apply`): the
-  reconstruction re-renders and the sliders move. A slider moved by hand drops back to measure.
+- **follow:** a valid fit (the median of the last three) of the parameters chosen (`params`)
+  that moved past a threshold from the geometry in use is applied through the same path as the
+  viewer's requests (`apply`): the reconstruction re-renders and the sliders move. A slider moved
+  by hand drops back to measure.
+
+With `higher_orders` (`set_higher_orders`, the setting and the viewer's switch) each fit of a
+whole region (the field, or `rows` rows) goes on to fit all the aberrations to the direct
+ptychography transfer of the same frames (`algorithms.direct_ptycho.aberrations`), a solve a
+unit, from the last valid one. Its C21, C23 and C30 (the median of its last three valid fits)
+show beside their sliders and are followed, by direct ptychography alone; where the shifts are
+not valid (as on most crystals and 2D materials) a valid transfer fit gives C10 (its best
+quadratic fit, as the shifts would), C12 and the rotation instead. Without it, a fit is the
+shifts' alone, about 30 ms of work on a GPU, and it starts on the rows held so far.
 
 Like direct ptychography's tracker (`live4d.parallax.direct_ptycho`), it has no thread: its owner
 (`BatchSink.feed`, `ParallaxRuntime.idle`) calls `step(budget_s)` inside the parallax callbacks, on
@@ -33,7 +43,12 @@ import time
 import numpy as np
 import torch
 
-from live4d.algorithms.direct_ptycho.aberrations import ScanFrequencies, Spectra, fitting
+from live4d.algorithms.direct_ptycho.aberrations import (
+    ScanFrequencies,
+    Spectra,
+    _edge_phase,
+    fitting,
+)
 from live4d.algorithms.parallax.calibration import (
     _wrap_deg,
     aberration_summary,
@@ -47,9 +62,15 @@ from live4d.algorithms.parallax.calibration import (
     quadratic_projection,
     transfer_plan,
 )
+from live4d.parallax.settings import AUTOTUNE_PARAMS
 
 MODES = ("off", "measure", "follow")
-PARAMS = ("c10", "c12", "rotation")
+PARAMS = AUTOTUNE_PARAMS
+#: the parameters of the transfer fit, and its values in the sliders' terms (Å, C30 in µm)
+HIGHER = ("c21", "c23", "c30")
+HIGHER_TERMS = ("c21a", "c21b", "c23a", "c23b", "c30")
+#: how far a higher order must move to be followed, rad at the aperture's edge (or 2σ)
+HIGHER_FOLLOW_RAD = 0.2
 #: positions summed into the group images per unit of work
 CHUNK = 8192
 #: at most this many positions per fit (larger regions are binned)
@@ -91,7 +112,8 @@ def _raw_float(raw: torch.Tensor, kind: str) -> torch.Tensor:
 class AutotuneTracker:
     """Fit the geometry of a `latest` `ParallaxAccumulator` from the frames it holds. Attaches
     itself (`acc.autotune`); its owner calls `step`. `apply(changes)` takes the viewer's parameter
-    changes ({"c10": Å, "rotation": °, "c12a": Å, "c12b": Å}) in follow mode."""
+    changes ({"c10": Å, "rotation": °, "c12a": Å, "c12b": Å}, and "c21a", "c21b", "c23a",
+    "c23b" in Å and "c30" in µm) in follow mode."""
 
     def __init__(self, acc, *, mode: str = "measure", params=PARAMS, every_s: float = 2.0,
                  rows: int = 0, apply=None, rotation_offset_deg: float = 0.0,
@@ -121,15 +143,10 @@ class AutotuneTracker:
         self.fit_device = torch.device("cpu") if acc.device.type == "mps" else acc.device
         self.group_target = int(group_target)
         self._set_plan(bright_field_plan(acc.geometry, target=self.group_target))
-        # the transfer fit (C21, C23, C30 too): its tiles, read in the same pass as the groups,
-        # the frequencies it fits (for a region's shape and step) and its last valid fit
-        self.higher_orders = bool(higher_orders)
-        self._tiles = transfer_plan(acc.geometry) if self.higher_orders else None
-        self._tile_group = (torch.as_tensor(self._tiles.column_group, device=self.device)
-                            if self._tiles is not None else None)
-        self._frequencies: tuple | None = None
-        self._transfer: tuple | None = None    # (start values, model) of the last valid fit
-        self._transfer_misses = 0              # invalid fits from it since
+        # the transfer fit (C21, C23, C30 too), with `higher_orders`
+        self.higher_orders = False
+        self._tiles = None
+        self._forget_transfer()
         self._held = np.zeros(self.n, dtype=bool)
         self._max_id = -1
         self._job = None
@@ -142,6 +159,7 @@ class AutotuneTracker:
         self.state = "waiting"
         self.note = ""
         self._closed = False
+        self.set_higher_orders(higher_orders)
         acc.autotune = self
 
     # ── the owner's: marks, mode, steps ──
@@ -159,6 +177,36 @@ class AutotuneTracker:
         self.mode = mode
         if mode == "off":
             self._job = None
+
+    def set_higher_orders(self, on: bool) -> None:
+        """Whether fits of whole regions go on to the transfer fit (C21, C23 and C30). Its tiles
+        are read in the same pass as the shift fit's groups. A change drops the fit under way,
+        which used the other plan; the next starts as one would have."""
+        on = bool(on)
+        if on == self.higher_orders:
+            return
+        self.higher_orders = on
+        self._tiles = transfer_plan(self.acc.geometry) if on else None
+        self._tile_group = (torch.as_tensor(self._tiles.column_group, device=self.device)
+                            if on else None)
+        if not on:
+            self._forget_transfer()
+        if self._job is not None:
+            self._job = None
+            self._job_started = -math.inf
+
+    def _forget_transfer(self) -> None:
+        """Drop the transfer fit's state: the frequencies it fits (for a region's shape and step),
+        its last valid fit and the history of its results, which the viewer no longer shows."""
+        self._tile_group = None
+        self._frequencies: tuple | None = None
+        self._transfer: tuple | None = None    # (start values, model) of the last valid fit
+        self._transfer_misses = 0              # invalid fits from it since
+        self.higher_history: list[dict] = []   # the last valid transfer fits, the sliders' terms
+        self.higher_result: dict | None = None  # their median, reported and followed
+        for fit in (getattr(self, "last", None), getattr(self, "result", None)):
+            if fit is not None:
+                fit.pop("higher", None)
 
     def close(self) -> None:
         self._closed = True
@@ -205,10 +253,7 @@ class AutotuneTracker:
         ny, nx = self.scan_shape
         if self._max_id < 0:
             return None
-        shifts = np.abs(np.asarray(self.acc.geometry.shifts))
-        u = float(self.acc.geometry.upsampling_factor)
-        need = max(MIN_ROWS, int(math.ceil(6 * shifts.max() / u)) if shifts.size else 0)
-        want = ny if self.rows <= 0 else min(max(self.rows, need), ny)
+        need, want = self._rows_needed()
         rows_held = self._held.reshape(ny, nx).all(axis=1)
         if rows_held.all():
             cursor = ((self._max_id % self.n) + 1) // nx       # rows of the current pass done
@@ -220,6 +265,14 @@ class AutotuneTracker:
         r0 = max(0, r1 - want)
         b = max(1, math.ceil(math.sqrt((r1 - r0) * nx / self.max_positions)))
         return r0, r1, b
+
+    def _rows_needed(self) -> tuple[int, int]:
+        """(the fewest rows a fit takes, the rows of a whole region: the field or `rows`)."""
+        ny = self.scan_shape[0]
+        shifts = np.abs(np.asarray(self.acc.geometry.shifts))
+        u = float(self.acc.geometry.upsampling_factor)
+        need = max(MIN_ROWS, int(math.ceil(6 * shifts.max() / u)) if shifts.size else 0)
+        return need, ny if self.rows <= 0 else min(max(self.rows, need), ny)
 
     def _set_plan(self, plan) -> None:
         self.plan = plan
@@ -242,6 +295,9 @@ class AutotuneTracker:
         acc = self.acc
         t_wall = time.perf_counter()
         first, total = r0 * nx, (r1 - r0) * nx
+        # the transfer fit on a whole region only: on the first pass's rows held so far it would be
+        # slow (a fit from scratch) and biased (a small field: its tapered edges)
+        transfer = self._tiles is not None and r1 - r0 >= self._rows_needed()[1]
         lo = 0
         sums = tiles = None
         while lo < total:
@@ -257,7 +313,7 @@ class AutotuneTracker:
                 sums = torch.zeros((self.plan.n_groups, total), dtype=torch.float32,
                                    device=self.device)
             sums[:, lo:hi] = group_sums(values, self._column_group, self.plan.n_groups).T
-            if self._tiles is not None:
+            if transfer:
                 if tiles is None:
                     tiles = torch.zeros((self._tiles.n_groups, total), dtype=torch.float32,
                                         device=self.device)
@@ -337,10 +393,15 @@ class AutotuneTracker:
             self._frequencies = (key, ScanFrequencies(
                 tiles.shape[1:], step, energy, semiangle, self._tiles.kappa, self._tiles.pixel,
                 device=self.fit_device))
+            self._sync()
             yield
-        spectra = Spectra.of(self._frequencies[1], tiles)
-        del tiles
-        yield
+        spectra = Spectra(self._frequencies[1])
+        flat = tiles.reshape(len(tiles), -1)                  # every position of the region
+        for pos in torch.arange(flat.shape[1], device=flat.device).split(CHUNK):
+            spectra.add(flat[:, pos].T, pos)
+            self._sync()                                       # a unit's work is done in it
+            yield
+        del tiles, flat
         b = quadratic_projection(self.plan.kappa)            # the shifts see C10 + b·C30
         if self._transfer is not None:
             start, model = self._transfer
@@ -367,10 +428,13 @@ class AutotuneTracker:
                 found = done.value
                 break
             solves += 1
+            self._sync()
             yield
         out = aberration_summary(found, semiangle, energy)
-        out.update(c10_quadratic=out["c10"] + b * out["c30"], solves=solves,
+        out.update(c10_quadratic=out["c10"] + b * out["c30"], projection=b, solves=solves,
                    wall_s=time.perf_counter() - t0)
+        for d in (out["sigma"], out["error"]):                 # of C10 + b·C30, as the shifts'
+            d["c10_quadratic"] = math.hypot(d["c10"], b * d["c30"])
         if out["valid"]:
             self._transfer = ({**found.values, "flip_cols": found.flip_cols,
                                "focus": found.focus}, found.model)
@@ -397,10 +461,19 @@ class AutotuneTracker:
     def _finish(self, fit: dict) -> None:
         fit["busy_s"] = self._job_busy
         self.fits += 1
-        was_valid = self.last["valid"] if self.last is not None else None
+        was_valid = self.last["geometry_valid"] if self.last is not None else None
         self.last = fit
+        higher = fit.get("higher")
+        fresh = higher is not None and higher["valid"]
+        if fresh:
+            self._take_higher(higher)
+        if not fit["valid"] and fresh:
+            fit = self._from_transfer(fit, higher)     # the shifts are not valid: the transfer's
+        self.last["geometry_valid"] = fit["valid"]
         if not fit["valid"]:
-            self.state, self.note = "invalid", "; ".join(fit["reasons"])
+            reasons = fit["reasons"] + ([f"transfer fit: {r}" for r in higher["reasons"]]
+                                        if higher is not None else [])
+            self.state, self.note = "invalid", "; ".join(reasons)
             if was_valid is not False:
                 print(f"[autotune] fit not valid: {self.note}", flush=True)
             return
@@ -415,13 +488,66 @@ class AutotuneTracker:
         result["phi12_deg"] = math.degrees(math.atan2(result["c12b"], result["c12a"])) / 2
         result.update({k: fit[k] for k in ("sigma", "rms_px", "rows", "bin", "time",
                                            "iterations", "groups", "outliers")})
-        if "higher" in fit:
-            result["higher"] = fit["higher"]
+        result["source"] = fit.get("source", "shifts")
+        if higher is not None:
+            result["higher"] = higher
         result["n"] = len(self.history)
         self.result = result
         self.state, self.note = "live", ""
         if self.mode == "follow":
-            self._follow(result)
+            self._follow(result, higher=fresh)
+
+    def _from_transfer(self, fit: dict, higher: dict) -> dict:
+        """The geometry of a valid transfer fit, in the shift fit's terms: C10 its best quadratic
+        fit over the shift fit's groups (C10 + b·C30, what the shifts would measure)."""
+        sigma = higher["sigma"]
+        return {**fit, "c10": higher["c10_quadratic"], "c12": higher["c12"],
+                "phi12_deg": higher["phi12_deg"], "c12a": higher["c12a"], "c12b": higher["c12b"],
+                "rotation": _wrap_deg(higher["rotation_deg"] + self.rotation_offset_deg),
+                "sigma": {"c10": sigma["c10_quadratic"], "c12a": sigma["c12a"],
+                          "c12b": sigma["c12b"], "rotation": sigma["rotation_deg"]},
+                "valid": True, "reasons": [], "source": "transfer"}
+
+    @staticmethod
+    def _terms(higher: dict, key: str | None = None) -> dict:
+        """A transfer fit's C21, C23 (Å) and C30 (µm) in the sliders' terms, or of its `sigma` or
+        `error` (`key`)."""
+        d = higher if key is None else higher[key]
+        return {t: float(d[t]) / (1e4 if t == "c30" else 1.0) for t in HIGHER_TERMS}
+
+    def _take_higher(self, higher: dict) -> None:
+        """A valid transfer fit into the history whose median is reported and followed."""
+        terms = {**self._terms(higher), "sigma": self._terms(higher, "sigma"),
+                 "error": self._terms(higher, "error")}
+        if self.higher_history and self._higher_jumped(terms):
+            self.higher_history = []                    # the microscope changed: start again
+        self.higher_history = (self.higher_history + [terms])[-HISTORY:]
+        result = {t: float(np.median([f[t] for f in self.higher_history])) for t in HIGHER_TERMS}
+        result.update(sigma=terms["sigma"], error=terms["error"], n=len(self.higher_history),
+                      explained=higher["explained"])
+        self.higher_result = result
+
+    def _higher_jumped(self, terms: dict) -> bool:
+        t = self.higher_thresholds(terms["sigma"])
+        med = {k: float(np.median([f[k] for f in self.higher_history])) for k in HIGHER_TERMS}
+        return any(self._higher_moved(terms, med, name) > JUMP * t[name] for name in HIGHER)
+
+    @staticmethod
+    def _higher_moved(a: dict, b: dict, name: str) -> float:
+        if name == "c30":
+            return abs(a["c30"] - b["c30"])
+        return math.hypot(a[f"{name}a"] - b[f"{name}a"], a[f"{name}b"] - b[f"{name}b"])
+
+    def higher_thresholds(self, sigma: dict) -> dict:
+        """How far C21 and C23 (Å) and C30 (µm) must move to be followed: `HIGHER_FOLLOW_RAD` at
+        the aperture's edge, or 2σ."""
+        geo = self.acc.geometry
+        edge = _edge_phase(float(geo.semiangle_cutoff), _energy(float(geo.wavelength)))
+        return {"c21": max(HIGHER_FOLLOW_RAD / edge["c21a"],
+                           2 * math.hypot(sigma["c21a"], sigma["c21b"])),
+                "c23": max(HIGHER_FOLLOW_RAD / edge["c23a"],
+                           2 * math.hypot(sigma["c23a"], sigma["c23b"])),
+                "c30": max(HIGHER_FOLLOW_RAD / edge["c30"] / 1e4, 2 * sigma["c30"])}
 
     def _jumped(self, fit: dict) -> bool:
         """Whether `fit` lies more than `JUMP` times the follow thresholds from the median of the
@@ -449,13 +575,18 @@ class AutotuneTracker:
         geo = self.acc.geometry
         ab = geo.aberration_coefs
         a, b = c12_ab(float(ab.get("C12", 0.0)), math.degrees(float(ab.get("phi12", 0.0))))
-        return {"c10": float(ab.get("C10", 0.0)), "c12a": a, "c12b": b,
-                "rotation": _wrap_deg(math.degrees(geo.rotation_angle or 0.0)
-                                      + self.rotation_offset_deg)}
+        out = {"c10": float(ab.get("C10", 0.0)), "c12a": a, "c12b": b,
+               "rotation": _wrap_deg(math.degrees(geo.rotation_angle or 0.0)
+                                     + self.rotation_offset_deg)}
+        for name, n in (("21", 1), ("23", 3)):
+            c, phi = float(ab.get(f"C{name}", 0.0)), float(ab.get(f"phi{name}", 0.0))
+            out[f"c{name}a"], out[f"c{name}b"] = c * math.cos(n * phi), c * math.sin(n * phi)
+        out["c30"] = float(ab.get("C30", 0.0)) / 1e4
+        return out
 
-    def changes(self, result: dict) -> dict:
+    def changes(self, result: dict, higher: bool = False) -> dict:
         """The slider changes that follow `result`: the parameters chosen that moved past their
-        thresholds."""
+        thresholds; with `higher` (a valid transfer fit this time), C21, C23 and C30 too."""
         cur, t = self.current(), self.thresholds(result["sigma"])
         out = {}
         if "c10" in self.params and abs(result["c10"] - cur["c10"]) > t["c10"]:
@@ -466,10 +597,20 @@ class AutotuneTracker:
         if "c12" in self.params and math.hypot(result["c12a"] - cur["c12a"],
                                                result["c12b"] - cur["c12b"]) > t["c12"]:
             out["c12a"], out["c12b"] = round(result["c12a"], 1), round(result["c12b"], 1)
+        h = self.higher_result
+        if higher and h is not None:
+            t = self.higher_thresholds(h["sigma"])
+            for name in HIGHER:
+                if name in self.params and self._higher_moved(h, cur, name) > t[name]:
+                    if name == "c30":
+                        out["c30"] = round(h["c30"], 3)
+                    else:
+                        out[f"{name}a"], out[f"{name}b"] = (round(h[f"{name}a"], 1),
+                                                            round(h[f"{name}b"], 1))
         return out
 
-    def _follow(self, result: dict) -> None:
-        changes = self.changes(result)
+    def _follow(self, result: dict, higher: bool = False) -> None:
+        changes = self.changes(result, higher)
         if not changes or self.apply is None:
             return
         try:
@@ -487,7 +628,8 @@ class AutotuneTracker:
         return (f"C10 {fit['c10']:.1f} ± {sig['c10']:.1f} Å, rotation {fit['rotation']:.2f} ± "
                 f"{sig['rotation']:.2f}°, C12 ({fit['c12a']:.1f}, {fit['c12b']:.1f}) ± "
                 f"({sig['c12a']:.1f}, {sig['c12b']:.1f}) Å, rms {fit['rms_px']:.2f} px, rows "
-                f"{fit['rows'][0]}-{fit['rows'][1]}")
+                f"{fit['rows'][0]}-{fit['rows'][1]}"
+                + (" (from the transfer fit)" if fit.get("source") == "transfer" else ""))
 
     def summary(self) -> str:
         """One line for the end of a series."""
@@ -507,14 +649,29 @@ class AutotuneTracker:
         if last is not None:
             meta["autotune_age_s"] = round(time.monotonic() - last["time"], 2)
         info = {"mode": self.mode, "fits": self.fits, "applied": self.applied, "note": self.note,
-                "params": list(self.params)}
+                "params": list(self.params), "higher_orders": self.higher_orders}
         if self.result is not None:
             r = self.result
             info["fit"] = {k: {"value": round(r[k], 3), "sigma": round(r["sigma"][k], 3)}
                            for k in ("c10", "c12a", "c12b", "rotation")}
-            info.update(rms_px=round(r["rms_px"], 3), rows=r["rows"], bin=r["bin"], n=r["n"])
-        if last is not None:
-            info.update(valid=last["valid"], reasons=last["reasons"],
+            info.update(rms_px=round(r["rms_px"], 3), rows=r["rows"], bin=r["bin"], n=r["n"],
+                        source=r["source"])
+        h, now = self.higher_result, (last or {}).get("higher")
+        if h is not None:
+            valid = bool(now and now["valid"])
+            note = (f"transfer fit: median of the last {h['n']} valid fits, ± its stated error "
+                    f"(the statistical one with the model's own); it explains "
+                    f"{100 * h['explained']:.0f}% of the signal above shot noise")
+            if not valid and now is not None:
+                note += "; last fit not valid: " + "; ".join(now["reasons"])
+            info.setdefault("fit", {}).update(
+                {k: {"value": round(h[k], 3), "sigma": round(h["error"][k], 3), "valid": valid,
+                     "note": note} for k in HIGHER_TERMS})
+        if now is not None:
+            info["higher"] = {"valid": now["valid"], "reasons": now["reasons"],
+                              "solves": now["solves"], "wall_s": round(now["wall_s"], 3)}
+        if last is not None:            # valid: the geometry, from the shifts or the transfer
+            info.update(valid=last.get("geometry_valid", last["valid"]), reasons=last["reasons"],
                         fit_s=round(last["busy_s"], 4), wall_s=round(last["wall_s"], 3))
         meta["autotune"] = info
         return meta

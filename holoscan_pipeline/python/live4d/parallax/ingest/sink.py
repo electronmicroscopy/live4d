@@ -36,6 +36,10 @@ FOLLOWERS = ("autotune", "direct_ptycho")
 #: own cost (gathering the positions, launching the deposit) is then a small part of it, and the
 #: branch still stalls for far less than it takes to fill the receiver's publication window
 DIRECT_PTYCHO_STEP_S = 0.008
+#: a step that runs past its budget is paid back from the follower's next budgets, up to this much:
+#: its units (a solve, a chunk) can be longer than a budget, and a one-off (a first call's kernels)
+#: is not paid back for seconds
+FOLLOWER_DEBT_MAX_S = 0.1
 #: the branch's load (its batches' time over their intervals, per LOAD_WINDOW_S) above which direct
 #: ptychography's share halves, and below which it grows back (`BatchSink.direct_ptycho_scale`)
 LOAD_HIGH, LOAD_LOW, LOAD_WINDOW_S = 0.8, 0.6, 0.5
@@ -58,7 +62,8 @@ class BatchSink:
     stall of the branch fills the receiver's publication window and then the source's buffers within
     tens of ms, so the branch must keep up batch by batch, not only on average. The shares are saved
     up into steps of DIRECT_PTYCHO_STEP_S, so that at a high frame rate direct ptychography steps
-    every few batches, efficiently.
+    every few batches, efficiently. A step longer than its budget is paid back from the next ones
+    (up to FOLLOWER_DEBT_MAX_S), so that each follower keeps to its share on average.
 
     The live fit of the geometry (`acc.autotune`, `live4d.parallax.autotune`) follows the same
     rules with its own `autotune_share` and credit, and the same load scale. At most one of the
@@ -155,8 +160,11 @@ class BatchSink:
             self._credit[name] = min(credit, DIRECT_PTYCHO_MAX_S)
             if not stepped and self._credit[name] >= DIRECT_PTYCHO_STEP_S:
                 with ACC_LOCK:
+                    began = time.perf_counter()
                     follower.step(self._credit[name])
-                self._credit[name] = 0.0
+                    spent = time.perf_counter() - began
+                self._credit[name] = max(min(0.0, self._credit[name] - spent),
+                                         -FOLLOWER_DEBT_MAX_S)
                 stepped = True
         self._last = time.perf_counter()
         if self.telemetry is not None:

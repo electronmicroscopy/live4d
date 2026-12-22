@@ -22,7 +22,7 @@ s = M·κ, with κ the pixel's angular offset from the disk centre on the raw fr
 7. fits all the aberrations, C21, C23 and C30 too, to the direct ptychography transfer
    (`algorithms.direct_ptycho.aberrations`; `transfer_aberrations`), which also checks the
    geometry of the shifts. Parallax corrects quadratic aberrations alone; direct ptychography
-   can use them all;
+   can use them all. Optional (`transfer`): without it the geometry is the shifts' alone;
 8. optionally refines C10 on the lattice (`refine_c10`, opt-in: it can lock onto narrow spikes);
 9. judges the fit (`verdict`).
 
@@ -603,6 +603,13 @@ def quadratic_projection(kappa: np.ndarray) -> float:
     return float((k2**2).sum() / k2.sum())
 
 
+def shift_projection(geometry) -> float:
+    """b of a `ParallaxGeometry`'s shift-fit groups (`bright_field_plan`, as autotune makes them,
+    and as calibrate does but for its own disk): its C10, the shifts' best quadratic fit, is C10 on
+    the axis + b·C30."""
+    return quadratic_projection(bright_field_plan(geometry).kappa)
+
+
 def transfer_aberrations(values: torch.Tensor, kappa: np.ndarray, pixel: float, geometry: dict,
                          projection: float, scan_sampling: float, energy: float, semiangle: float,
                          rotation_prior: float | None = None, flip_cols: bool | None = None) -> dict:
@@ -697,7 +704,8 @@ class Calibration:
     angular_sampling: float
     scan_sampling: float
     geometry: dict          # C10, C12/φ12, θ, flip (and M): the parallax geometry
-    higher_orders: dict     # all the aberrations, from the transfer (`transfer_aberrations`)
+    higher_orders: dict     # all the aberrations, from the transfer (`transfer_aberrations`);
+    #                         empty when it was not fitted (`calibrate(transfer=False)`)
     sigma: dict             # bootstrap standard errors over the groups
     shift_rms_px: float     # rms residual of the quadratic model over the kept groups, scan px
     n_groups: int           # groups whose shifts were measured
@@ -731,9 +739,22 @@ class Calibration:
         clear maximum, else the shift fit's."""
         return self.refine["best_c10"] if self.refine.get("used") else self.geometry["c10"]
 
+    def higher_settings(self) -> dict:
+        """C21, C23 (Å, the angles in degrees) and C30 (Å) of a valid transfer fit, as settings
+        (`live4d.parallax.settings`): direct ptychography's alone, with `higher_orders` so that
+        the live viewer shows them and autotune goes on fitting them; empty when it is not valid
+        (or was not fitted)."""
+        h = self.higher_orders or {}
+        if not h.get("valid"):
+            return {}
+        return {"c21": round(float(h["c21"]), 1), "phi21": round(float(h["phi21_deg"]), 2),
+                "c23": round(float(h["c23"]), 1), "phi23": round(float(h["phi23_deg"]), 2),
+                "c30": round(float(h["c30"]), -1), "higher_orders": True}
+
     def settings(self) -> dict:
         """The `parallax:` YAML settings (`live4d.parallax.settings`): the acquisition values
-        given plus the geometry measured; C12 only when significant."""
+        given plus the geometry measured; C12 only when significant, C21, C23 and C30 when the
+        transfer fit is valid (defocus stays the shifts' quadratic fit, which they hold)."""
         g = self.geometry
         out = {"enabled": True, "energy": float(self.energy), "semiangle": float(self.semiangle),
                "angular_sampling": round(float(self.angular_sampling), 5),
@@ -743,6 +764,7 @@ class Calibration:
                "flip_cols": bool(g["flip_cols"])}
         if self.astigmatism_significant():
             out.update(c12=round(float(g["c12"]), 1), phi12=round(float(g["phi12_deg"]), 2))
+        out.update(self.higher_settings())
         return out
 
     def flags(self) -> list[str]:
@@ -759,6 +781,11 @@ class Calibration:
             f.append("--flip-cols")
         if self.astigmatism_significant():
             f += [f"--c12={g['c12']:.0f}", f"--phi12={g['phi12_deg']:.1f}"]
+        h = self.higher_orders or {}
+        if h.get("valid"):                                     # as `higher_settings`
+            f += [f"--c21={h['c21']:.0f}", f"--phi21={h['phi21_deg']:.1f}",
+                  f"--c23={h['c23']:.0f}", f"--phi23={h['phi23_deg']:.1f}", f"--c30={h['c30']:.0f}",
+                  "--higher-orders"]
         return f
 
 
@@ -856,13 +883,15 @@ def calibrate(batches: Batches, scan: tuple[int, int], energy: float, semiangle:
               tol: float = 0.01, max_iterations: int = 30, loss: bool = True,
               bootstrap: int = 200, refine: bool = False,
               refine_band: tuple[float, float] | None = None, refine_span: float | None = None,
-              descan_block: int | None = None, device: str = "cpu", log=print) -> Calibration:
+              descan_block: int | None = None, transfer: bool = True, device: str = "cpu",
+              log=print) -> Calibration:
     """The whole calibration (module docstring). Without `angular_sampling` (mrad/px) it is the
     semiangle over the fitted disk radius. `lowpass` (1/Å) limits the spatial frequencies the
     shifts are measured from, and with them the band at the disk edge whose pixels are not used
     (`bf_groups`); by default 15% of the disk radius, at most the scan's Nyquist. `flip_cols`
     fixes the handedness (default: measured). `refine`: C10 on the lattice (`refine_c10`, with
-    `refine_band` and `refine_span`; opt-in)."""
+    `refine_band` and `refine_span`; opt-in). `transfer`: the transfer fit of all the aberrations
+    (without it, `higher_orders` is empty and the geometry the shifts' alone)."""
     t0 = time.perf_counter()
     mean, n_mean, top = mean_pattern(batches, mean_every)
     disk = fit_disk(mean, top, n_mean)
@@ -888,11 +917,15 @@ def calibrate(batches: Batches, scan: tuple[int, int], energy: float, semiangle:
         raise ValueError(f"only {len(groups.starts)} groups lie {margin:.1f} px inside the disk "
                          f"edge: lower the low-pass or the group size")
     # finer tiles of the whole disk for the transfer, read in the same pass
-    tiles = bf_groups(disk, max(1, round(math.sqrt(math.pi / TRANSFER_TILES) * disk.radius)))
-    both = Groups(pix=np.concatenate([groups.pix, tiles.pix]), size=groups.size,
-                  starts=np.concatenate([groups.starts, len(groups.pix) + tiles.starts]),
-                  offsets=np.concatenate([groups.offsets, tiles.offsets]))
-    passed = scan_images(batches, both, tuple(scan), disk)
+    if transfer:
+        tiles = bf_groups(disk, max(1, round(math.sqrt(math.pi / TRANSFER_TILES) * disk.radius)))
+        groups_read = Groups(
+            pix=np.concatenate([groups.pix, tiles.pix]), size=groups.size,
+            starts=np.concatenate([groups.starts, len(groups.pix) + tiles.starts]),
+            offsets=np.concatenate([groups.offsets, tiles.offsets]))
+    else:
+        groups_read = groups
+    passed = scan_images(batches, groups_read, tuple(scan), disk)
     placed = passed.placed
     if placed < 0.9 * scan[0] * scan[1]:
         log(f"[calibrate] WARNING: only {placed} of {scan[0] * scan[1]} scan positions have a frame")
@@ -907,10 +940,10 @@ def calibrate(batches: Batches, scan: tuple[int, int], energy: float, semiangle:
     sigma = bootstrap_sigma(kappa, shifts, geo, bootstrap)
     ts = time.perf_counter()
     radians = angular_sampling * 1e-3
-    ho = transfer_aberrations(torch.as_tensor(passed.stack[n_groups:], device=device),
-                              tiles.offsets * radians, tiles.size * radians, geo,
-                              quadratic_projection(kappa), scan_sampling, energy, semiangle,
-                              rotation_prior, flip_cols)
+    ho = (transfer_aberrations(torch.as_tensor(passed.stack[n_groups:], device=device),
+                               tiles.offsets * radians, tiles.size * radians, geo,
+                               quadratic_projection(kappa), scan_sampling, energy, semiangle,
+                               rotation_prior, flip_cols) if transfer else {})
     t3 = time.perf_counter()
     keep = geo["inliers"]
     rms = lambda r: float(np.sqrt((r ** 2).sum(1).mean()) / scan_sampling)   # noqa: E731
@@ -954,9 +987,12 @@ def loss_scan(cal: Calibration, images: torch.Tensor, kappa: np.ndarray) -> dict
     l_rot = vl([model_shifts(g, kappa, rotation_deg=r) for r in rots])
     l_other = vl([model_shifts(g, kappa, rotation_deg=r, flip_cols=not g["flip_cols"])
                   for r in other])
-    fit, higher, none = vl([model_shifts(g, kappa), model_shifts(cal.higher_orders, kappa),
-                            np.zeros_like(kappa)])
-    return {"geometry": float(fit), "with_higher_orders": float(higher), "no_shift": float(none),
+    fields = [model_shifts(g, kappa), np.zeros_like(kappa)]
+    if cal.higher_orders:
+        fields.append(model_shifts(cal.higher_orders, kappa))
+    fit, none, *higher = vl(fields)
+    return {"geometry": float(fit), "no_shift": float(none),
+            "with_higher_orders": float(higher[0]) if higher else None,
             "c10": c10s.tolist(), "loss_c10": l_c10.tolist(),
             "rotation": rots.tolist(), "loss_rotation": l_rot.tolist(),
             "other_rotation": other.tolist(), "loss_other_handedness": l_other.tolist(),

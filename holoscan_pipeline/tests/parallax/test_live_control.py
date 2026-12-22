@@ -3,8 +3,10 @@
   • `ParallaxAccumulator.set_geometry`: "latest" re-renders the frames it holds, exactly what a
     fresh reconstruction with the new geometry gives; the other modes restart their image; the
     bright-field pixels can't change;
-  • `LiveControl`: C10 / rotation / C12 (as a, b) into `args` and the running accumulator, the
-    accumulate mode switched with a new accumulator handed to the sink, reset, refusals;
+  • `LiveControl`: C10 / rotation / C12 (as a, b) into `args` and the running accumulator, and
+    C21 / C23 / C30 into direct ptychography's alone (parallax unchanged), their sliders shown
+    with the "higher orders" switch or a value set, the accumulate mode switched with a new
+    accumulator handed to the sink, reset, refusals;
   • the viewer's /params (GET, POST) only with a control;
   • and through the runner: tune a replayed recording after the replay, then Ctrl-C saves the
     tuned image and prints its flags.
@@ -157,6 +159,71 @@ def test_control_retunes_switches_modes_and_resets():
             control.update(bad)
 
 
+def test_the_higher_orders_leave_parallax_unchanged():
+    """C21, C23 and C30 are direct ptychography's alone: parallax keeps its image and its shifts,
+    the geometry carries them (in radians), and the tuned flags say them."""
+    algo, args = _args("--accumulate", "latest")
+    control = LiveControl(algo, args)
+    acc = algo.build(args)
+    sink = BatchSink(acc, live_publisher=None, live_every=1e9)
+    control.attach(acc, lambda: sink)
+    frames = _frames(seed=7)
+    for s in range(0, _NPOS, 40):
+        sink.feed(frames[s:s + 40], np.arange(s, min(s + 40, _NPOS)))
+    before, shifts = acc.result().copy(), acc.geometry.shifts.copy()
+    state = control.update({"c21a": 300.0, "c21b": -400.0, "c23a": 0.0, "c23b": 250.0, "c30": 2.0})
+    assert "parallax unchanged" in state["note"]
+    assert args.c21 == pytest.approx(500.0) and args.phi21 == pytest.approx(
+        math.degrees(math.atan2(-400, 300)))
+    assert args.c23 == pytest.approx(250.0) and args.phi23 == pytest.approx(30.0)
+    assert args.c30 == pytest.approx(2e4) and args.defocus == -1.5e4
+    coefs = acc.geometry.aberration_coefs
+    assert coefs["C21"] == pytest.approx(500.0) and coefs["C30"] == pytest.approx(2e4)
+    assert coefs["phi23"] == pytest.approx(math.radians(30.0)) and coefs["C10"] == -1.5e4
+    np.testing.assert_array_equal(acc.result(), before)
+    np.testing.assert_array_equal(acc.geometry.shifts, shifts)
+    flags = algo.tuned_flags(args)
+    assert "--c21=500.0" in flags and "--c23=250.0" in flags and "--phi23=30.0" in flags
+    assert "--c30=20000" in flags and "--defocus=-15000.0" in flags
+    meta = acc.snapshot()[2]
+    assert meta["C30"] == pytest.approx(2e4) and meta["phi23_deg"] == pytest.approx(30.0)
+    state = control.update({"c10": -1.2e4})               # a quadratic change re-renders as before
+    assert "re-rendered" in state["note"] and acc.geometry.aberration_coefs["C30"] == pytest.approx(2e4)
+
+
+def test_the_higher_orders_switch_shows_their_sliders():
+    """Quadratic by default: the higher orders' sliders are listed hidden (so that a reset
+    restores them) until the "higher orders" switch or a value set shows them; nothing applied is
+    hidden. The switch needs accumulate latest, says its flag, and a reset turns it off and the
+    values back."""
+    def hidden(state):
+        return {p["name"]: p.get("hidden", False) for p in state["params"]}
+
+    algo, args = _args("--accumulate", "latest")
+    control = LiveControl(algo, args)
+    state = control.state()
+    assert not args.higher_orders and all(hidden(state)[n] for n in ("c21a", "c23b", "c30"))
+    state = control.update({"higher_orders": True})
+    assert args.higher_orders and not any(hidden(state).values())
+    assert "--higher-orders" in state["flags"] and "transfer fit" in state["note"]
+    assert dict((s["name"], s["value"]) for s in state["switches"])["higher_orders"]
+    state = control.update({"c23b": 300.0, "higher_orders": False})
+    assert not args.higher_orders and not any(hidden(state).values())   # C23 is set
+    assert "keep the values set" in state["note"]
+    state = control.update({"reset": True})
+    assert not args.higher_orders and args.c23 == pytest.approx(0.0)
+    assert all(hidden(state)[n] for n in ("c21a", "c23b", "c30"))
+    shown = LiveControl(*_args("--accumulate", "latest", "--c30=2e4")).state()
+    assert not hidden(shown)["c30"] and not hidden(shown)["c21a"]
+    on = LiveControl(*_args("--accumulate", "latest", "--higher-orders")).state()
+    assert not any(hidden(on).values()) and "--higher-orders" in on["flags"]
+    scan_algo, scan_args = _args("--higher-orders")
+    scan = LiveControl(scan_algo, scan_args)
+    assert all(hidden(scan.state())[n] for n in ("c21a", "c30"))   # no direct ptychography
+    with pytest.raises(ValueError, match="accumulate latest"):
+        scan.update({"higher_orders": True})
+
+
 def _step_until(acc, cond, budget=0.05, timeout=60.0):
     """Step direct ptychography as the live tick does between batches, until `cond()`."""
     deadline = time.monotonic() + timeout
@@ -189,7 +256,8 @@ def test_control_direct_ptycho_weights_and_channel():
     state = control.state()
     assert getattr(acc, "direct_ptycho", None) is None
     assert [(w["name"], w["value"]) for w in state["switches"]] == [
-        ("direct_ptycho_weights", False), ("autotune", False), ("autotune_follow", False)]
+        ("direct_ptycho_weights", False), ("higher_orders", False), ("autotune", False),
+        ("autotune_follow", False)]
     assert [(c["name"], c["active"]) for c in state["channels"]] == [("direct_ptycho", False)]
     try:
         state = control.update({"direct_ptycho_weights": True})  # the weights only
@@ -280,9 +348,22 @@ def test_params_endpoint(viewer):
     base = viewer(control)
     assert _get(base + "/state")[1]["control"] is True
     status, state = _get(base + "/params")
-    assert status == 200 and [p["name"] for p in state["params"]] == ["c10", "rotation", "c12a", "c12b"]
+    assert status == 200 and [p["name"] for p in state["params"]] == [
+        "c10", "rotation", "c12a", "c12b", "c21a", "c21b", "c23a", "c23b", "c30"]
+    assert all("direct ptychography only" in p["title"] for p in state["params"][4:])
+    assert [p.get("hidden", False) for p in state["params"]] == [False] * 4 + [True] * 5
     status, state = _post(base + "/params", {"c10": -1.4e4})
     assert status == 200 and state["params"][0]["value"] == -1.4e4 and args.defocus == -1.4e4
+    status, state = _post(base + "/params", {"c21b": 500.0, "c30": 1.5})   # µm, in Å
+    assert status == 200 and args.c21 == pytest.approx(500.0) and args.phi21 == pytest.approx(90.0)
+    assert args.c30 == pytest.approx(1.5e4) and args.defocus == -1.4e4
+    values = {p["name"]: p["value"] for p in state["params"]}
+    assert values["c21a"] == pytest.approx(0, abs=0.1) and values["c21b"] == pytest.approx(500.0)
+    assert values["c30"] == pytest.approx(1.5)
+    assert not any(p.get("hidden") for p in state["params"])   # a value set: shown
+    scan = LiveControl(*_args())                          # scan mode: no direct ptychography
+    assert [p["name"] for p in _get(viewer(scan) + "/params")[1]["params"]
+            if not p.get("hidden")] == ["c10", "rotation", "c12a", "c12b"]
     with pytest.raises(urllib.error.HTTPError) as e:
         _post(base + "/params", {"nope": 1})
     assert e.value.code == 400

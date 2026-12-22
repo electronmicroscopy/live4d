@@ -105,7 +105,8 @@ class Algorithm(ABC):
     def live_params(self, args: argparse.Namespace) -> list[dict]:
         """The reconstruction parameters a viewer may tune while running, each a dict with
         `name`, `label`, `unit`, `value` (now), `step` and `span` (the slider's half range about
-        its starting value). Default: none."""
+        its starting value), and optionally `title` and `hidden` (not shown now, e.g. in another
+        mode; listed so that a reset restores it). Default: none."""
         return []
 
     def retune(self, acc: Accumulator, args: argparse.Namespace, values: dict) -> str:

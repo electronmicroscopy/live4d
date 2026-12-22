@@ -35,8 +35,10 @@ with the scan, which is what makes direct ptychography streamable.
   output grid, (Ny·U, Nx·U) at the upsampled scan step, through a refine-2 cubic B-spline.
 
 Conventions: the probe is built on parallax's k-grid (the rotation, the column flip and the disk
-centre of `ParallaxGeometry`, χ of `readout.quadratic_aberration_surface`, the abTEM sign: C10 < 0
-is underfocus), so direct ptychography and parallax agree in orientation by construction. In
+centre of `ParallaxGeometry`, χ of `readout.aberration_surface` with C21, C23 and C30 too, the
+abTEM sign: C10 < 0 is underfocus), so direct ptychography and parallax agree in orientation by
+construction. Its C10 is on the axis: the geometry's, parallax's best quadratic fit, less b·C30
+(`probe_coefficients`). In
 quantem's terms the frames are the column-flipped ("canonical") ones, its origin the disk centre
 after the flip, its `rotation_angle` the rotation in degrees and its C10 the `--defocus` value.
 
@@ -63,7 +65,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from live4d.algorithms.parallax.readout import quadratic_aberration_surface
+from live4d.algorithms.parallax.readout import aberration_surface
 
 __all__ = ["DirectPtychoSetup", "bf_offsets", "bright_field_mean", "normalize", "reconstruct_once"]
 
@@ -251,8 +253,21 @@ def _probe_rows(kx, ky, wavelength, semiangle, angular_sampling, coefs, rotation
     width = np.sqrt((np.cos(phi) * angular_sampling[0] * 1e-3) ** 2
                     + (np.sin(phi) * angular_sampling[1] * 1e-3) ** 2)
     aperture = np.clip((semiangle * 1e-3 - alpha) / width + 0.5, 0.0, 1.0)
-    chi = quadratic_aberration_surface(alpha, phi, wavelength, coefs)
+    chi = aberration_surface(alpha, phi, wavelength, coefs)
     return aperture * np.exp(-1j * chi)
+
+
+def probe_coefficients(geometry) -> dict:
+    """The probe's aberrations (`readout.aberration_surface`): the geometry's, with C10 on the
+    axis. The geometry's C10 is parallax's, the best quadratic fit over the shift fit's groups,
+    which holds b·C30 (`calibration.shift_projection`); without C30 they are the geometry's."""
+    coefs = dict(geometry.aberration_coefs)
+    c30 = float(coefs.get("C30", 0.0))
+    if c30:
+        # imported here: the calibration imports the transfer fit, and so this package
+        from live4d.algorithms.parallax.calibration import shift_projection
+        coefs["C10"] = float(coefs.get("C10", 0.0)) - shift_projection(geometry) * c30
+    return coefs
 
 
 def _support(probe: np.ndarray) -> np.ndarray:
@@ -615,6 +630,8 @@ def geometry_key(geometry) -> tuple:
             tuple(round(float(v), 12) for v in geometry.sampling),
             round(float(coefs.get("C10", 0.0)), 6), round(float(coefs.get("C12", 0.0)), 6),
             round(float(coefs.get("phi12", 0.0)), 9),
+            tuple(round(float(coefs.get(k, 0.0)), 9 if k.startswith("phi") else 6)
+                  for k in ("C21", "phi21", "C23", "phi23", "C30")),
             round(float(geometry.rotation_angle or 0.0), 12),
             np.asarray(geometry.bf_flat_inds).tobytes(), bool(geometry.flip_cols),
             None if geometry.probe_center is None else tuple(geometry.probe_center))
@@ -708,7 +725,7 @@ class DirectPtychoSetup:
         wavelength = float(geometry.wavelength)
         angular = dk * wavelength * 1e3                         # mrad/px
         rotation = float(geometry.rotation_angle or 0.0)
-        coefs = dict(geometry.aberration_coefs)
+        coefs = probe_coefficients(geometry)
         shift = center_fraction(geometry) * dk if subpixel_center else np.zeros(2)
 
         def refined(m):                                 # a generator: `yield from` it

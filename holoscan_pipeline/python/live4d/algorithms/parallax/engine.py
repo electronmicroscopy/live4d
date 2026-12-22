@@ -220,6 +220,8 @@ def preprocess_geometry(
         angular_sampling | reciprocal_sampling: detector pixel size, in mrad/px or 1/Å/px
             respectively — supply exactly one (angular is the usual microscope readout).
         aberration_coefs: {"C10", "C12", "phi12"} in Å / Å / rad. Empty → in-focus (no shifts).
+            C21/phi21, C23/phi23 and C30 are kept for direct ptychography; the shifts use C10
+            and C12 alone, C10 being their best quadratic fit.
         rotation_angle: scan/detector relative rotation in radians (None → none).
         upsampling_factor: output-grid upsampling U ≥ 1 (finer shifts); 1 → scan grid. A
             fractional U gives a round(N·U) grid of pixel size step/U, each scan position
@@ -646,13 +648,24 @@ class ParallaxAccumulator:
         """Re-shift with another geometry while running: new C10, C12 or rotation, with the same
         bright-field pixels and output grid. "latest" re-deposits every frame it holds, so the
         image is at once what the new geometry gives for them; the other modes keep no frames,
-        so their image (and "reset" / "swap"'s last completed pass) restarts. Returns which."""
+        so their image (and "reset" / "swap"'s last completed pass) restarts. Returns which.
+        A geometry that changes only the higher orders (C21, C23, C30) leaves parallax as it is:
+        only direct ptychography's weights are rebuilt."""
         if (not np.array_equal(np.asarray(geometry.bf_flat_inds),
                                np.asarray(self.geometry.bf_flat_inds))
                 or tuple(geometry.upsampled_scan_gpts) != self.upsampled_scan_gpts):
             raise ValueError("a new geometry must keep the bright-field pixels and the output "
-                             "grid: only C10, C12 and the rotation can change while running")
+                             "grid: only the aberrations and the rotation can change while running")
         shifts = np.asarray(geometry.shifts)
+        old = self.geometry
+        if (np.array_equal(shifts, np.asarray(old.shifts))
+                and geometry.rotation_angle == old.rotation_angle
+                and all(geometry.aberration_coefs.get(k, 0.0) == old.aberration_coefs.get(k, 0.0)
+                        for k in ("C10", "C12", "phi12"))):
+            self.geometry = geometry
+            if self.direct_ptycho is not None:
+                self.direct_ptycho.set_geometry(geometry)
+            return "parallax unchanged (the higher orders are direct ptychography's)"
         self.geometry = geometry
         self._sy = torch.as_tensor(shifts[:, 0], dtype=torch.long, device=self.device)
         self._sx = torch.as_tensor(shifts[:, 1], dtype=torch.long, device=self.device)
@@ -840,6 +853,11 @@ class ParallaxAccumulator:
             "pass": max(max_id, 0) // self.n_positions,
             "progress": 0.0 if max_id < 0 else (max_id % self.n_positions + 1) / self.n_positions,
         }
+        ab = geo.aberration_coefs.get
+        if any(ab(k) for k in ("C21", "C23", "C30")):     # direct ptychography's higher orders
+            meta.update(C21=float(ab("C21", 0.0)), phi21_deg=round(math.degrees(ab("phi21", 0.0)), 6),
+                        C23=float(ab("C23", 0.0)), phi23_deg=round(math.degrees(ab("phi23", 0.0)), 6),
+                        C30=float(ab("C30", 0.0)))
         rows = self.complete_rows()
         if rows is not None:              # a partly filled image: e.g. the viewers' FFT uses these
             meta["complete_rows"] = rows

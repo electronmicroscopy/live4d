@@ -125,7 +125,10 @@ def test_parallax_optional_and_requires_explicit_physics():
     dict(direct_ptycho_share=0, accumulate="latest"),
     dict(direct_ptycho_share=1.5, accumulate="latest"),
     dict(direct_ptycho_share=float("nan"), accumulate="latest"),
-    dict(compute_obf=True), dict(obf_share=0.3, direct_ptycho_share=0.3, accumulate="latest")])
+    dict(compute_obf=True), dict(obf_share=0.3, direct_ptycho_share=0.3, accumulate="latest"),
+    dict(c21=float("nan")), dict(phi23="10"), dict(c30=float("inf")),
+    dict(autotune_params=["c10", "c40"]), dict(autotune_params=[]), dict(higher_orders=1),
+    dict(higher_orders="yes")])
 def test_parallax_rejects_invalid_settings(bad):
     with pytest.raises(ValueError):
         PipelineConfig(parallax=dict(PARALLAX_PHYSICS, **bad))
@@ -140,6 +143,21 @@ def test_parallax_direct_ptycho_settings():
         precompute_direct_ptycho_weights=True, direct_ptycho_share=0.25, **PARALLAX_PHYSICS))
     assert config.parallax["compute_direct_ptycho"]
     assert config.parallax["direct_ptycho_share"] == 0.25
+
+
+def test_parallax_higher_order_settings():
+    """C21, C23 and C30 (Å, the angles in degrees), direct ptychography's alone. By default the
+    fit is quadratic (`higher_orders` off) and follow applies whatever is fitted."""
+    defaults = PipelineConfig(parallax=dict(enabled=True, **PARALLAX_PHYSICS)).parallax
+    assert all(defaults[key] is None for key in ("c21", "phi21", "c23", "phi23", "c30"))
+    assert defaults["higher_orders"] is False
+    assert tuple(defaults["autotune_params"]) == ("c10", "c12", "rotation", "c21", "c23", "c30")
+    config = PipelineConfig(parallax=dict(
+        enabled=True, accumulate="latest", c21=700, phi21=-30.5, c23=350.0, phi23=12, c30=6.5e4,
+        higher_orders=True, autotune="follow", autotune_params=["c10", "c21"],
+        **PARALLAX_PHYSICS)).parallax
+    assert config["c21"] == 700 and config["phi23"] == 12 and config["c30"] == 6.5e4
+    assert config["higher_orders"] and list(config["autotune_params"]) == ["c10", "c21"]
 
 
 def test_the_old_obf_names_still_load_with_a_message(capsys):
